@@ -30,8 +30,11 @@ python scripts/check.py
 runtime tests (including the golden traces shared with Swift), and the harness against the
 portable pipeline. It needs no devices, models, or network.
 
-Install the explicitly named, enabled model artifacts, then build the local CTranslate2
-conversion of the translation model. Fetching needs many gigabytes; startup never downloads:
+The desktop preview automatically downloads the enabled models needed by the selected
+voice mode when you start a session. Downloads use many gigabytes, resume after interruption,
+and are verified against the manifest before capture starts. The CLI remains offline and
+requires models to be installed explicitly. You can also install them manually and build
+the local CTranslate2 conversion of the translation model:
 
 ```powershell
 uv run --project harness python scripts/fetch_models.py --models faster-whisper-large-v3,qwen3-4b-instruct-2507,omnivoice-0.6b-torch
@@ -92,9 +95,9 @@ ducks other applications too. If a source remains quiet after an interrupted run
 Ambiguous or missing sessions remain in the recovery journal for manual inspection rather
 than being restored by guessing. Crash and device-change recovery still need qualification.
 
-The interface starts models locally and has no download button. If a model is missing,
-it reports the explicit fetch command above. The GPU setting can be Automatic, NVIDIA GPU,
-or CPU; the CLI below also supports per-stage choices.
+When models are missing, the interface downloads them before starting the session; Stop
+cancels setup and starting again resumes it. Model conversion remains a manual, offline step.
+The GPU setting can be Automatic, NVIDIA GPU, or CPU; the CLI below also supports per-stage choices.
 
 ## Live translation from the CLI
 

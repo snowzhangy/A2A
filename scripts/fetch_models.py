@@ -8,18 +8,21 @@
 Downloads resume from `<cache>/.partial`, verify size and SHA-256 per file, and promote a
 model directory atomically into `<cache>/<id>/<revision>` only after every file passes.
 Only enabled entries named on the command line are fetched; restricted entries also need a
-recorded license determination and --allow-restricted. Runtime code never downloads.
+recorded license determination and --allow-restricted. The Windows desktop setup invokes
+this script before starting a session; inference workers never download.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -102,7 +105,7 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _download(url: str, part: Path, size: int, *, timeout: float = 60) -> None:
+def _download(url: str, part: Path, size: int, *, timeout: float = 60, progress=None) -> None:
     part.parent.mkdir(parents=True, exist_ok=True)
     have = part.stat().st_size if part.exists() else 0
     if have > size:
@@ -114,8 +117,17 @@ def _download(url: str, part: Path, size: int, *, timeout: float = 60) -> None:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
         mode = "ab" if have and status == 206 else "wb"
+        downloaded = have if mode == "ab" else 0
+        started = time.monotonic()
+        last_report = started
         with open(part, mode) as fh:
-            shutil.copyfileobj(resp, fh, length=1 << 20)
+            while block := resp.read(1 << 20):
+                fh.write(block)
+                downloaded += len(block)
+                now = time.monotonic()
+                if progress and now - last_report >= 3:
+                    progress(downloaded, (downloaded - (have if mode == "ab" else 0)) / (now - started))
+                    last_report = now
 
 
 def fetch(doc: dict, ids: list[str], cache: Path, *, allow_restricted: bool = False, log=print) -> list[Path]:
@@ -135,21 +147,27 @@ def fetch(doc: dict, ids: list[str], cache: Path, *, allow_restricted: bool = Fa
             raise ManifestError("; ".join(mine))
         rev = e["upstream"]["revision"]
         final = cache / mid / rev
-        if final.exists() and all(_sha256(final / f["path"]) == f["sha256"] for f in e["files"]):
+        if final.exists() and all((final / f["path"]).is_file() and _sha256(final / f["path"]) == f["sha256"] for f in e["files"]):
             log(f"{mid}@{rev}: already present and verified")
             promoted.append(final)
             continue
         partial_root = cache / ".partial" / mid / rev
-        for f in e["files"]:
+        def download_file(f):
             part = partial_root / (f["path"] + ".part")
             log(f"{mid}: {f['path']} ({f['size']} bytes)")
-            _download(f["url"], part, f["size"])
+            def progress(done, rate):
+                log(f"{mid}: {f['path']} {done / f['size']:.0%} · {rate / (1024 * 1024):.1f} MiB/s")
+
+            _download(f["url"], part, f["size"], progress=progress)
             actual_size = part.stat().st_size
             digest = _sha256(part)
             if actual_size != f["size"] or digest != f["sha256"]:
                 part.unlink(missing_ok=True)
                 raise ManifestError(f"{mid}/{f['path']}: verification failed "
                                     f"(size {actual_size} vs {f['size']}, sha256 {digest[:12]}… vs {f['sha256'][:12]}…)")
+        # Independent model files can download together; each partial remains resumable.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(download_file, e["files"]))
         staging = cache / ".staging" / f"{mid}@{rev}"
         if staging.exists():
             shutil.rmtree(staging)

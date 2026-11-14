@@ -89,6 +89,13 @@ def test_fetch_verifies_and_promotes_atomically(server, tmp_path):
     assert fm.fetch(manifest(server), ["tiny-model"], tmp_path, log=lambda *_: None) == [final]
 
 
+def test_fetch_repairs_an_incomplete_existing_installation(server, tmp_path):
+    final = tmp_path / "tiny-model" / REV
+    final.mkdir(parents=True)
+    assert fm.fetch(manifest(server), ["tiny-model"], tmp_path, log=lambda *_: None) == [final]
+    assert (final / "weights/model.bin").read_bytes() == PAYLOAD
+
+
 def test_corrupt_artifact_is_rejected_and_not_promoted(server, tmp_path):
     with pytest.raises(fm.ManifestError, match="verification failed"):
         fm.fetch(manifest(server, "corrupt.bin"), ["tiny-model"], tmp_path, log=lambda *_: None)
@@ -103,6 +110,24 @@ def test_interrupted_download_resumes_with_range(server, tmp_path):
     fm.fetch(manifest(server), ["tiny-model"], tmp_path, log=lambda *_: None)
     assert RangeHandler.ranges == ["bytes=40000-"]
     assert (tmp_path / "tiny-model" / REV / "weights/model.bin").read_bytes() == PAYLOAD
+
+
+def test_independent_files_download_concurrently(tmp_path, monkeypatch):
+    doc = manifest("http://example.invalid")
+    second = copy.deepcopy(doc["entries"][0]["files"][0])
+    second["path"] = "weights/second.bin"
+    doc["entries"][0]["files"].append(second)
+    barrier = threading.Barrier(2, timeout=5)
+
+    def download(_url, part, _size, *, progress):
+        barrier.wait()
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(PAYLOAD)
+
+    monkeypatch.setattr(fm, "_download", download)
+    final = fm.fetch(doc, ["tiny-model"], tmp_path, log=lambda *_: None)[0]
+    assert (final / "weights/model.bin").read_bytes() == PAYLOAD
+    assert (final / "weights/second.bin").read_bytes() == PAYLOAD
 
 
 def test_disabled_and_restricted_entries_are_never_fetched(server, tmp_path):

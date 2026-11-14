@@ -163,8 +163,9 @@ def validate(o: argparse.Namespace) -> None:
         fail("--device is auto, cuda, mps, or cpu")
     for stage in ("asr", "mt", "tts"):
         selected = getattr(o, f"{stage}_device")
-        if selected is not None and selected not in ("auto", "cuda", "mps", "cpu"):
-            fail(f"--{stage}-device is auto, cuda, mps, or cpu")
+        allowed = ("auto", "cuda", "mps", "cpu", "gufo")
+        if selected is not None and selected not in allowed:
+            fail(f"invalid --{stage}-device")
         setattr(o, f"{stage}_device", selected or o.device)
     if o.quality_first:
         o.fluent = True
@@ -240,13 +241,15 @@ def validate(o: argparse.Namespace) -> None:
         fail("--tts system uses Windows speech; on macOS use apple/ a2a-pipeline --tts system")
     o.clone_model = o.clone_model or ("omnivoice" if sys.platform != "darwin" else "qwen")
     o.clone_backend = o.clone_backend or ("mlx" if sys.platform == "darwin" else "torch")
-    if o.tts == "clone" and not o.clone_fake and o.clone_backend == "torch" and o.clone_model != "omnivoice":
+    if o.tts == "clone" and not o.clone_fake and o.clone_backend == "torch" and o.clone_model != "omnivoice" and o.tts_device != "gufo":
         # Qwen's TorchVoiceWorker path also starts a reference transcriber; --dual-clone starts
         # two of them, so its torch backend is left to the MLX path until that is measured.
         fail("the torch voice backend supports only --clone-model omnivoice"
              + (" (--dual-clone needs --clone-backend mlx)" if o.dual_clone else ""))
     if o.tts == "clone" and o.clone_backend == "mlx" and sys.platform != "darwin" and not o.clone_fake:
         fail("the MLX voice backend requires macOS on Apple silicon")
+    if o.tts == "clone" and o.tts_device == "gufo" and (o.clone_mode != "xvector" or o.dual_clone or o.clone_delivery != "pinned"):
+        fail("Gufo voice requires --clone-mode xvector and does not support dual-clone or per-line delivery")
     if o.voice_ref_text and not o.voice_ref:
         fail("--voice-ref-text needs --voice-ref")
     if o.voice_ref and o.clone_mode == "icl" and not o.voice_ref_text:
@@ -266,6 +269,12 @@ def validate(o: argparse.Namespace) -> None:
 
 
 def clone_worker_command(o) -> list[str]:
+    if o.tts_device == "gufo":
+        from .workers.model_paths import installed_model
+        from .workers.speech import gufo_executable
+
+        return [sys.executable, "-m", "a2a_runtime.workers.gufo_tts_worker", "--exe", gufo_executable(),
+                "--path", str(installed_model("qwen3-tts-12hz-1.7b-gufo", "tts"))]
     """The TTS worker command: explicit paths, or research/tts_worker.py in this repository
     under the interpreter of its backend (the research env for MLX, this env for torch)."""
     worker = o.clone_worker or str(REPO_ROOT / "research" / "tts_worker.py")
@@ -399,10 +408,13 @@ def make_synthesizer(o, stop_event=None, gates=None):
             log(refusal)
         else:
             factory = DualCloneVoiceSynthesizer
-    log(f"starting the {o.clone_model} voice worker ({o.clone_backend}, {o.clone_mode})")
+    backend = "gufo" if o.tts_device == "gufo" else o.clone_backend
+    log(f"starting the {o.clone_model} voice worker ({backend}, {o.clone_mode})")
     gate = {"load_gate": gates.mt_sized} if gates is not None and factory is CloneVoiceSynthesizer else {}
     clone = factory(command, conditioning=o.clone_mode, target_language=o.direction.target, stop_event=stop_event,
                     **gate)
+    if o.tts_device == "gufo":
+        clone.supports_fill = False
     info = clone.info
     log(f"voice worker ready: {info.model}, load {info.load_seconds:.1f} s, warm-up {info.warmup_seconds:.1f} s"
         + (f", {info.device}" if info.device else ""))

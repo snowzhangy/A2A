@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import REPO_ROOT, native
 from .models.base import AdapterError
-from .workers.model_paths import installed_model
+from .workers.model_paths import ModelNotInstalled, installed_model
 
 
 @dataclass(frozen=True)
@@ -97,7 +97,24 @@ def enumerate_devices() -> tuple[list[SourceChoice], list[OutputChoice]]:
     return sources, outputs
 
 
-def preflight(captions_only: bool, voice: str = "clone", picture: bool = False, background: bool = False) -> None:
+def gufo_supported() -> bool:
+    """Only select Gufo automatically when its own hardware diagnostic passes."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from .workers.speech import gufo_executable
+
+        result = subprocess.run([gufo_executable(), "diagnose", "--json", "--section", "gpu"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10,
+                                creationflags=0x08000000)
+        doc = json.loads(result.stdout)
+        return result.returncode == 0 and doc.get("compatibility", {}).get("overallVerdict") == "supported"
+    except (AdapterError, OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def preflight(captions_only: bool, voice: str = "clone", picture: bool = False, background: bool = False,
+              device: str = "auto") -> list[str]:
     if sys.platform != "win32":
         raise RuntimeError("This desktop interface requires Windows. On macOS, use the A2A app.")
     if not native.library_path().exists():
@@ -109,27 +126,77 @@ def preflight(captions_only: bool, voice: str = "clone", picture: bool = False, 
                                + ". Run: uv sync --project runtime --locked --extra video")
     if background and not (REPO_ROOT / "runtime" / "separator" / ".venv" / "Scripts" / "python.exe").is_file():
         raise RuntimeError("Background audio needs: uv sync --project runtime/separator --locked")
-    dependencies = ["torch", "faster_whisper", "ctranslate2", "transformers"]
     clone = not captions_only and voice == "clone"
-    if clone:
-        dependencies.append("omnivoice")
+    if device == "gufo":
+        from .workers.speech import gufo_executable
+
+        gufo_executable()
+        dependencies = []
+        models = [("qwen3-asr-1.7b-gufo", "asr"), ("qwen3.8-27b-gufo-q4", "mt")]
+        if clone:
+            models.append(("qwen3-tts-12hz-1.7b-gufo", "tts"))
+    else:
+        dependencies = ["torch", "faster_whisper", "ctranslate2", "transformers"]
+        if clone:
+            dependencies.append("omnivoice")
+        models = [("faster-whisper-large-v3", "asr"), ("qwen3-4b-instruct-2507", "mt")]
+        if clone:
+            models.append(("omnivoice-0.6b-torch", "tts"))
     missing = [name for name in dependencies if importlib.util.find_spec(name) is None]
     if missing:
         raise RuntimeError("Missing inference dependencies: " + ", ".join(missing)
                            + ". Run: uv sync --project runtime --locked --extra gpu")
-    try:
-        installed_model("faster-whisper-large-v3", "asr")
-        installed_model("qwen3-4b-instruct-2507", "mt")
-        if clone:
-            installed_model("omnivoice-0.6b-torch", "tts")
-    except AdapterError as error:
-        raise RuntimeError(str(error)) from error
+    missing_models = []
+    for model_id, stage in models:
+        try:
+            installed_model(model_id, stage)
+        except ModelNotInstalled:
+            missing_models.append(model_id)
+        except AdapterError as error:
+            raise RuntimeError(str(error)) from error
+    return missing_models
+
+
+class ModelSetupProcess:
+    """Download explicitly selected manifest models before starting the audio session."""
+
+    def __init__(self, models: list[str]) -> None:
+        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.process = subprocess.Popen(
+            [sys.executable, "-u", str(REPO_ROOT / "scripts" / "fetch_models.py"), "--models", ",".join(models)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(REPO_ROOT),
+            creationflags=0x08000000 if sys.platform == "win32" else 0,
+        )
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        last_line = ""
+        for raw in iter(self.process.stdout.readline, b""):
+            last_line = raw.decode("utf-8", "replace").strip()
+            if last_line:
+                self.events.put(("status", last_line))
+        self.events.put(("done", (self.process.wait(), last_line)))
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            if sys.platform == "win32":
+                # A venv pythonw.exe is a launcher with a separate Python child. Terminating
+                # the launcher alone leaves the actual download writing to the partial files.
+                try:
+                    result = subprocess.run(["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            timeout=5, creationflags=0x08000000)
+                    if result.returncode == 0 or self.process.poll() is not None:
+                        return
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            self.process.terminate()
 
 
 def pipeline_command(options: SessionOptions, trace_path: Path, parent_pid: int | None = None) -> list[str]:
     if (not options.global_mix and options.pid <= 0) or options.direction not in ("zh-en", "en-zh"):
         raise ValueError("Select a valid audio source and translation direction")
-    if options.device not in ("auto", "cuda", "cpu") or options.playback not in ("translated", "original"):
+    if options.device not in ("auto", "cuda", "cpu", "gufo") or options.playback not in ("translated", "original"):
         raise ValueError("Invalid device or playback selection")
     if options.voice not in ("clone", "system"):
         raise ValueError("Invalid voice selection")
@@ -138,15 +205,22 @@ def pipeline_command(options: SessionOptions, trace_path: Path, parent_pid: int 
         raise ValueError("Delayed picture needs a source window and a 1–30 second delay")
     source = ["--tap-global"] if options.global_mix else ["--tap-pid", str(options.pid)]
     cmd = [sys.executable, "-u", "-m", "a2a_runtime.cli", *source,
-           "--direction", options.direction, "--asr", "whisper", "--mt", "llm", "--device", options.device,
+           "--direction", options.direction, "--asr", "whisper", "--mt", "llm", "--device",
+           "auto" if options.device == "gufo" else options.device,
            "--events-stdout", "--control-stdin", "--trace", str(trace_path), "--tail-seconds", "3",
            "--parent-pid", str(parent_pid if parent_pid is not None else os.getpid())]
+    if options.device == "gufo":
+        cmd += ["--asr-device", "gufo", "--asr-model", "qwen3-asr-1.7b-gufo",
+                "--mt-device", "gufo", "--mt-model", "qwen3.8-27b-gufo-q4"]
     if options.captions_only:
         cmd += ["--captions-only", "--tts", "tone"]
         return cmd
     clone = options.voice == "clone"
     # The Mac app's session (SessionModel.pipelineArguments), with this host's models.
-    cmd += (["--tts", "clone", "--clone-model", "omnivoice", "--clone-backend", "torch"] if clone else ["--tts", "system"])
+    cmd += (["--tts", "clone", "--clone-model", "qwen" if options.device == "gufo" else "omnivoice",
+             "--clone-backend", "torch"] if clone else ["--tts", "system"])
+    if clone and options.device == "gufo":
+        cmd += ["--tts-device", "gufo", "--clone-mode", "xvector"]
     cmd += ["--translation-only", "--fluent", "--no-shorten", "--speakers", "auto", "--playback", options.playback]
     if options.picture_delay_ms:
         cmd += ["--presentation-delay-ms", str(options.picture_delay_ms)]

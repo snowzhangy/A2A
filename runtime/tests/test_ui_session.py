@@ -17,6 +17,7 @@ from a2a_runtime.models.base import AdapterError
 from a2a_runtime.ui_session import (SessionOptions, choices_from_sessions, diagnostic_message, pipeline_command,
                                     voice_progress_text)
 from a2a_runtime.workers import speech
+from a2a_runtime.workers.model_paths import ModelNotInstalled
 
 
 def test_audio_sessions_resolve_to_browser_root_and_are_deduplicated():
@@ -28,6 +29,84 @@ def test_audio_sessions_resolve_to_browser_root_and_are_deduplicated():
                 SimpleNamespace(pid=3, state="inactive"), SimpleNamespace(pid=8, state="active")]
     sources = choices_from_sessions(sessions, processes, own_pid=8)
     assert [(s.pid, s.name, s.active) for s in sources] == [(1, "chrome.exe", True), (3, "player.exe", False)]
+
+
+def test_preflight_downloads_only_models_needed_for_selected_voice(monkeypatch):
+    from a2a_runtime import ui_session
+
+    monkeypatch.setattr(ui_session.sys, "platform", "win32")
+    monkeypatch.setattr(ui_session.native, "library_path", lambda: Path(__file__))
+    monkeypatch.setattr(ui_session.importlib.util, "find_spec", lambda _: object())
+    seen = []
+
+    def model(model_id, stage):
+        seen.append(model_id)
+        if stage != "asr":
+            raise ModelNotInstalled(model_id)
+
+    monkeypatch.setattr(ui_session, "installed_model", model)
+    assert ui_session.preflight(False, "system") == ["qwen3-4b-instruct-2507"]
+    assert "omnivoice-0.6b-torch" not in seen
+    assert ui_session.preflight(False, "clone") == ["qwen3-4b-instruct-2507", "omnivoice-0.6b-torch"]
+    assert ui_session.preflight(True, "clone") == ["qwen3-4b-instruct-2507"]
+
+    def invalid(*_):
+        raise AdapterError("invalid manifest entry")
+
+    monkeypatch.setattr(ui_session, "installed_model", invalid)
+    with pytest.raises(RuntimeError, match="invalid manifest entry"):
+        ui_session.preflight(False, "system")
+
+
+def test_model_setup_runs_selected_fetch_and_reports_failure(monkeypatch, tmp_path):
+    from a2a_runtime import ui_session
+
+    script = tmp_path / "scripts" / "fetch_models.py"
+    script.parent.mkdir()
+    script.write_text("import sys\nprint('fetching ' + sys.argv[-1], flush=True)\n"
+                      "print('network unavailable', flush=True)\nsys.exit(1)\n", encoding="utf-8")
+    monkeypatch.setattr(ui_session, "REPO_ROOT", tmp_path)
+    setup = ui_session.ModelSetupProcess(["speech", "translation"])
+    events = []
+    while not events or events[-1][0] != "done":
+        events.append(setup.events.get(timeout=10))
+    assert ("status", "fetching speech,translation") in events
+    assert events[-1] == ("done", (1, "network unavailable"))
+
+
+@pytest.mark.parametrize("code,stopping,expected", [(0, False, "started"), (1, False, "failed"), (1, True, "stopped")])
+def test_ui_only_starts_session_after_successful_model_setup(monkeypatch, code, stopping, expected):
+    from a2a_runtime import ui
+
+    class Status:
+        def set(self, text):
+            self.text = text
+
+    class Progress(dict):
+        def stop(self):
+            pass
+
+    window = ui.A2AWindow.__new__(ui.A2AWindow)
+    events = queue.Queue()
+    events.put(("done", (code, "network unavailable")))
+    window.setup = SimpleNamespace(events=events)
+    window.pending_options = None if stopping else SessionOptions(1, voice="system")
+    window.session = None
+    window.discovery = queue.Queue()
+    window.progress = Progress()
+    window.status = Status()
+    window.root = SimpleNamespace(after=lambda *_: None)
+    window.closing = False
+    window.stopping = stopping
+    window._update_controls = lambda: None
+    started = []
+    window._start_session = started.append
+    monkeypatch.setattr(ui, "preflight", lambda *args, **kwargs: [])
+    monkeypatch.setattr(ui.messagebox, "showerror", lambda *args, **kwargs: None)
+    window._poll()
+    assert bool(started) == (expected == "started")
+    if expected != "started":
+        assert expected in window.status.text.lower()
 
 
 def test_caption_and_voice_session_commands_preserve_control_and_privacy(tmp_path):
@@ -67,6 +146,19 @@ def test_system_audio_session_matches_the_mac_app(tmp_path):
     assert parse(system[4:]).fluent
     with pytest.raises(ValueError):
         pipeline_command(SessionOptions(0, global_mix=True, voice="robot"), tmp_path / "bad.jsonl")
+
+
+def test_amd_gufo_session_selects_gpu_workers_and_speaker_only_cloning(tmp_path):
+    from a2a_runtime.cli import parse
+
+    cmd = pipeline_command(SessionOptions(0, global_mix=True, device="gufo"), tmp_path / "gufo.jsonl")
+    options = parse(cmd[4:])
+    assert options.asr_device == options.mt_device == options.tts_device == "gufo"
+    assert options.asr_model == "qwen3-asr-1.7b-gufo" and options.mt_model == "qwen3.8-27b-gufo-q4"
+    assert options.clone_mode == "xvector" and options.clone_model == "qwen"
+    captions = parse(pipeline_command(SessionOptions(0, global_mix=True, device="gufo", captions_only=True),
+                                      tmp_path / "captions.jsonl")[4:])
+    assert captions.asr_device == captions.mt_device == "gufo" and captions.captions_only
 
 
 def test_delayed_picture_session_uses_slots_and_requires_a_window(tmp_path):

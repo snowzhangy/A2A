@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from a2a_runtime.core.direction import TranslationDirection, TranslationLanguage
-from a2a_runtime.core.types import AudioFrame16k, SourceSpan, SpeechEnd, SpeechStart, TranslationRequest, UnitID
+from a2a_runtime.core.types import AudioFrame16k, SourceSpan, SpeakerAssign, SpeakerID, SpeechEnd, SpeechStart, TranslationRequest, UnitID
 from a2a_runtime.models.base import AdapterError
 from a2a_runtime.workers import protocol, speech
 from a2a_runtime.workers.speech_worker import asr_auto_device, free_after_reserve, mt_auto_cuda, mt_ct2_compute
@@ -105,6 +105,43 @@ def test_short_utterance_finalizes_without_a_prior_partial(fake):
     job_id = recognizer._worker.sent[0][0]["id"]
     recognizer._worker.reply(ev="result", id=job_id, words=[{"text": "好", "start": 0, "end": .2}])
     assert recognizer.drain_hypotheses()[0].is_final
+
+
+def test_gufo_final_keeps_vad_reference_interval_without_fabricating_word_timestamps(fake):
+    recognizer = speech.WhisperRecognizer("asr", TranslationLanguage.MANDARIN)
+    recognizer.device = "gufo-gpu"
+    recognizer.accept(AudioFrame16k(SourceSpan(0, 24_000), np.zeros(8_000, np.float32)))
+    recognizer.on_vad_event(SpeechStart(24_000))
+    recognizer.accept(AudioFrame16k(SourceSpan(24_000, 36_000), np.zeros(4_000, np.float32)))
+    recognizer.on_vad_event(SpeechEnd(36_000))
+    job = recognizer._worker.sent[0][0]
+    recognizer._worker.reply(ev="result", id=job["id"], words=[{"text": "你好"}])
+    hypothesis = recognizer.drain_hypotheses()[0]
+    assert hypothesis.tokens[0].span is None
+    assert recognizer.reference_span(hypothesis.utterance) == SourceSpan(24_000, 36_000)
+    assert recognizer.reference_span(hypothesis.utterance) is None
+
+
+def test_gufo_reference_uses_only_new_speaker_labeled_audio():
+    from a2a_runtime.driver import Driver
+
+    driver = Driver.__new__(Driver)
+    speaker = SpeakerID("S1")
+    driver.o = SimpleNamespace(asr_device="gufo", clone_mode="xvector", tts="clone", captions_only=False)
+    driver.acquires_reference = True
+    driver.gufo_reference_frontier = {}
+    driver.known_speakers = {speaker}
+    driver.try_remembered_voice = lambda _: None
+    driver.pipeline = SimpleNamespace(speaker_coverage=lambda _: (speaker, 1.0, 1.0))
+    offered = []
+    driver.offer_reference = lambda h, span, spk: offered.append((h, span, spk))
+    driver.note_speaker(SpeakerAssign(speaker, SourceSpan(0, 48_000)))
+    driver.note_speaker(SpeakerAssign(speaker, SourceSpan(24_000, 72_000)))
+    assert [span for _, span, _ in offered] == [SourceSpan(0, 48_000), SourceSpan(48_000, 72_000)]
+    assert all(h.text == "" and spk == speaker for h, _, spk in offered)
+    driver.pipeline.speaker_coverage = lambda _: (SpeakerID("S2"), 0.8, 1.0)
+    driver.note_speaker(SpeakerAssign(speaker, SourceSpan(72_000, 96_000)))
+    assert len(offered) == 2
 
 
 def test_translation_worker_returns_completion_and_rejects_prefix(fake):

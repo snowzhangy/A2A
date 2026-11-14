@@ -11,7 +11,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from . import release_version
-from .ui_session import LoadingStages, PipelineProcess, SessionOptions, enumerate_devices, preflight, voice_progress_text
+from .ui_session import (LoadingStages, ModelSetupProcess, PipelineProcess, SessionOptions,
+                         enumerate_devices, gufo_supported, preflight, voice_progress_text)
 
 BG = "#0e1421"
 INK = "#e9eef8"
@@ -23,12 +24,29 @@ CONTROL = "#27344a"
 PRIMARY = "#3267d6"
 
 
+def window_size(work_width: int, work_height: int) -> tuple[int, int]:
+    """Leave room for the window frame inside the current desktop work area."""
+    return max(1, min(960, work_width - 32)), max(1, min(900, work_height - 64))
+
+
+def work_area(root: tk.Tk) -> tuple[int, int]:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+            return rect.right - rect.left, rect.bottom - rect.top
+    return root.winfo_screenwidth(), root.winfo_screenheight()
+
+
 class A2AWindow:
     def __init__(self, root: tk.Tk, *, enumerate_on_start: bool = True) -> None:
         self.root = root
         self.root.title(f"A2A v{release_version()} — Live translation")
-        self.root.geometry("960x900")
-        self.root.minsize(820, 760)
+        width, height = window_size(*work_area(root))
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(600, width), min(400, height))
         self.root.configure(bg=BG)
         self.root.option_add("*TCombobox*Listbox.background", CONTROL)
         self.root.option_add("*TCombobox*Listbox.foreground", INK)
@@ -40,7 +58,7 @@ class A2AWindow:
         self.direction = tk.StringVar(value="Mandarin → English")
         self.mode = tk.StringVar(value="voice")
         self.playback = tk.StringVar(value="translated")
-        self.device = tk.StringVar(value="Automatic")
+        self.device = tk.StringVar(value="AMD GPU (Gufo)" if gufo_supported() else "Automatic")
         self.status = tk.StringVar(value="Choose System audio or an application that is playing audio.")
         self.quality_first = tk.BooleanVar(value=False)
         self.background = tk.BooleanVar(value=False)
@@ -55,6 +73,8 @@ class A2AWindow:
         self.sources = []
         self.outputs = []
         self.session: PipelineProcess | None = None
+        self.setup: ModelSetupProcess | None = None
+        self.pending_options: SessionOptions | None = None
         self.stopping = False
         self.closing = False
         self.discovery: queue.Queue = queue.Queue()
@@ -94,12 +114,24 @@ class A2AWindow:
         inner.pack(fill="both", padx=20, pady=15)
         self._label(inner, title, size=11, weight="bold", anchor="w").pack(fill="x")
         if hint:
-            self._label(inner, hint, size=9, color=MUTED, anchor="w", justify="left").pack(fill="x", pady=(3, 0))
+            label = self._label(inner, hint, size=9, color=MUTED, anchor="w", justify="left")
+            label.pack(fill="x", pady=(3, 0))
+            label.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(1, event.width)))
         return inner
 
     def _layout(self) -> None:
-        outer = tk.Frame(self.root, bg=BG)
-        outer.pack(fill="both", expand=True, padx=30, pady=22)
+        viewport = tk.Frame(self.root, bg=BG)
+        viewport.pack(fill="both", expand=True)
+        self.page = tk.Canvas(viewport, bg=BG, highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=self.page.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.page.pack(side="left", fill="both", expand=True)
+        self.page.configure(yscrollcommand=scrollbar.set)
+        outer = tk.Frame(self.page, bg=BG, padx=30, pady=22)
+        content = self.page.create_window((0, 0), window=outer, anchor="nw")
+        outer.bind("<Configure>", lambda _event: self.page.configure(scrollregion=self.page.bbox("all")))
+        self.page.bind("<Configure>", lambda event: self.page.itemconfigure(content, width=event.width))
+        self.root.bind_all("<MouseWheel>", self._scroll_page, add="+")
         heading = tk.Frame(outer, bg=BG)
         heading.pack(fill="x", pady=(0, 16))
         self._label(heading, "A2A", size=23, weight="bold", bg=BG).pack(side="left")
@@ -143,16 +175,21 @@ class A2AWindow:
         self.system_radio.pack(side="left", padx=(15, 0))
         self.caption_radio = tk.Radiobutton(row2, text="Captions only", value="captions", **radio)
         self.caption_radio.pack(side="left", padx=15)
-        self._label(row2, "Compute", size=9, color=MUTED).pack(side="left", padx=(20, 7))
-        self.device_box = ttk.Combobox(row2, state="readonly", width=12, textvariable=self.device,
-                                     values=("Automatic", "NVIDIA GPU", "CPU"))
+        compute_row = tk.Frame(settings, bg=CARD)
+        compute_row.pack(fill="x", pady=(8, 0))
+        self._label(compute_row, "Compute", size=9, color=MUTED).pack(side="left", padx=(0, 7))
+        self.device_box = ttk.Combobox(compute_row, state="readonly", width=17, textvariable=self.device,
+                                     values=("Automatic", "AMD GPU (Gufo)", "NVIDIA GPU", "CPU"))
         self.device_box.pack(side="left")
         self.quality_check = tk.Checkbutton(settings, text="Prioritize complete phrases (more delay, fewer skipped lines)",
                                             variable=self.quality_first, bg=CARD, fg=INK, activebackground=CARD,
                                             activeforeground=INK, selectcolor=CARD, disabledforeground=MUTED,
                                             font=("Segoe UI", 10), highlightthickness=0, anchor="w")
         self.quality_check.pack(fill="x", pady=(10, 0))
-        self._label(settings, "", textvariable=self.mode_hint, size=9, color=MUTED, anchor="w").pack(fill="x", pady=(8, 0))
+        mode_hint = self._label(settings, "", textvariable=self.mode_hint, size=9, color=MUTED,
+                                anchor="w", justify="left")
+        mode_hint.pack(fill="x", pady=(8, 0))
+        mode_hint.bind("<Configure>", lambda event: event.widget.configure(wraplength=max(1, event.width)))
 
         playback = self._section(outer, "Playback settings",
                                  "Show a selected window late so translated speech meets the actor. "
@@ -211,14 +248,21 @@ class A2AWindow:
         scroll.pack(side="right", fill="y")
         self.captions = tk.Text(caption_frame, wrap="word", bg=CARD, fg=INK, bd=0, relief="flat",
                                 font=("Segoe UI", 11), cursor="arrow", yscrollcommand=scroll.set,
-                                state="disabled", highlightthickness=0, spacing3=7)
+                                state="disabled", highlightthickness=0, spacing3=7, height=5)
         self.captions.pack(fill="both", expand=True)
         scroll.config(command=self.captions.yview)
         self.captions.tag_configure("source", foreground=MUTED)
         self.captions.tag_configure("target", foreground=INK, font=("Segoe UI", 11, "bold"))
 
+    def _scroll_page(self, event) -> str | None:
+        # Text and dropdown lists handle their own wheel events.
+        if event.widget.winfo_class() in ("Text", "Listbox", "TCombobox"):
+            return None
+        self.page.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
+
     def refresh(self) -> None:
-        if self.session or self.closing:
+        if self.session or self.setup or self.closing:
             return
         self.refresh_button.config(state="disabled")
         self.status.set("Looking for audio sessions…")
@@ -232,7 +276,7 @@ class A2AWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_discovery(self, data, error) -> None:
-        self.refresh_button.config(state="normal" if not self.session else "disabled")
+        self.refresh_button.config(state="normal" if not self.session and not self.setup else "disabled")
         if error:
             self.status.set("Could not list audio sources: " + error)
             return
@@ -248,8 +292,9 @@ class A2AWindow:
         else:
             self.source_var.set("")
         self.output_box.current(next((i for i, o in enumerate(self.outputs) if o.id == old_output), 0))
-        self.status.set("Choose a source, then start translation." if self.sources
-                        else "No audio sessions found. Start playback in an app and press Refresh.")
+        if not self.session and not self.setup:
+            self.status.set("Choose a source, then start translation." if self.sources
+                            else "No audio sessions found. Start playback in an app and press Refresh.")
         self._update_controls()
 
     def _toggle_picture(self) -> None:
@@ -273,7 +318,7 @@ class A2AWindow:
             self.picture_window = None
 
     def _update_controls(self) -> None:
-        busy = self.session is not None
+        busy = self.session is not None or self.setup is not None
         for box in (self.source_box, self.direction_box, self.output_box, self.device_box):
             box.configure(state="disabled" if busy else "readonly")
         for radio in (self.voice_radio, self.system_radio, self.caption_radio, self.quality_check,
@@ -299,34 +344,37 @@ class A2AWindow:
 
     def start(self) -> None:
         index = self.source_box.current()
-        if self.session or not (0 <= index < len(self.sources)):
+        if self.session or self.setup or not (0 <= index < len(self.sources)):
             return
         captions_only = self.mode.get() == "captions"
         voice = "system" if self.mode.get() == "system" else "clone"
         try:
+            device = {"Automatic": "auto", "AMD GPU (Gufo)": "gufo", "NVIDIA GPU": "cuda", "CPU": "cpu"}[self.device.get()]
             picture = self.picture.get() and not captions_only
             if picture and not (0 <= self.video_box.current() < len(self.video_choices)):
                 raise RuntimeError("Choose a window for the delayed picture.")
-            preflight(captions_only, voice, picture=picture,
-                      background=self.background.get() and not captions_only)
+            missing_models = preflight(captions_only, voice, picture=picture,
+                                       background=self.background.get() and not captions_only, device=device)
             output_index = self.output_box.current()
             output = self.outputs[output_index].id if 0 <= output_index < len(self.outputs) else ""
             source = self.sources[index]
             options = SessionOptions(pid=source.pid, global_mix=source.global_mix,
                                      direction="zh-en" if self.direction.get().startswith("Mandarin") else "en-zh",
                                      captions_only=captions_only, output_id=output, playback=self.playback.get(),
-                                     device={"Automatic": "auto", "NVIDIA GPU": "cuda", "CPU": "cpu"}[self.device.get()],
+                                     device=device,
                                      voice=voice, quality_first=self.quality_first.get(),
                                      picture_delay_ms=int(self.picture_delay.get()) * 1000 if picture else 0,
                                      video_hwnd=self.video_choices[self.video_box.current()].hwnd if picture else None,
                                      background=self.background.get() and not captions_only)
-            self.session = PipelineProcess(options)
-            if picture:
-                from .video.capture import DelayedCapture
-                from .video.tk import DelayedPictureWindow
-
-                capture = DelayedCapture(options.video_hwnd, options.picture_delay_ms)
-                self.picture_window = DelayedPictureWindow(self.root, capture, self._video_error)
+            if missing_models:
+                self.setup = ModelSetupProcess(missing_models)
+                self.pending_options = options
+                self.stopping = False
+                self.status.set("Downloading missing models. This may take a while and use many GB of data…")
+                self.progress.start(12)
+                self._update_controls()
+                return
+            self._start_session(options)
         except Exception as error:
             self._stop_picture()
             if self.session is not None:
@@ -335,6 +383,15 @@ class A2AWindow:
             self.status.set("Unable to start. Check setup and try again.")
             messagebox.showerror("Cannot start A2A", str(error), parent=self.root)
             return
+
+    def _start_session(self, options: SessionOptions) -> None:
+        self.session = PipelineProcess(options)
+        if options.picture_delay_ms:
+            from .video.capture import DelayedCapture
+            from .video.tk import DelayedPictureWindow
+
+            capture = DelayedCapture(options.video_hwnd, options.picture_delay_ms)
+            self.picture_window = DelayedPictureWindow(self.root, capture, self._video_error)
         self._clear_captions()
         self.stopping = False
         self.loading_started = time.monotonic()
@@ -353,6 +410,13 @@ class A2AWindow:
                 self.status.set(self._live_status())
 
     def stop(self) -> None:
+        if self.setup and not self.stopping:
+            self.stopping = True
+            self.pending_options = None
+            self.status.set("Stopping model download…")
+            self.setup.stop()
+            self._update_controls()
+            return
         if not self.session or self.stopping:
             return
         self.stopping = True
@@ -364,7 +428,7 @@ class A2AWindow:
         self._update_controls()
 
     def close(self) -> None:
-        if self.session:
+        if self.session or self.setup:
             self.closing = True
             self.stop()
         else:
@@ -416,6 +480,47 @@ class A2AWindow:
                 self._apply_discovery(data, error)
         except queue.Empty:
             pass
+        if self.setup:
+            try:
+                while True:
+                    kind, value = self.setup.events.get_nowait()
+                    if kind == "status" and not self.stopping:
+                        self.status.set("Downloading models: " + str(value))
+                    elif kind == "done":
+                        code, last_line = value
+                        options = self.pending_options
+                        self.setup = None
+                        self.pending_options = None
+                        self.progress.stop()
+                        self.progress["value"] = 0
+                        if self.closing:
+                            self.root.destroy()
+                            return
+                        if self.stopping:
+                            self.stopping = False
+                            self.status.set("Model download stopped. Start again to resume.")
+                        elif code:
+                            self.status.set("Model download failed. Start again to retry.")
+                            messagebox.showerror("Cannot download models", str(last_line), parent=self.root)
+                        else:
+                            try:
+                                remaining = preflight(options.captions_only, options.voice,
+                                                      picture=bool(options.picture_delay_ms), background=options.background,
+                                                      device=options.device)
+                                if remaining:
+                                    raise RuntimeError("Models are still missing: " + ", ".join(remaining))
+                                self._start_session(options)
+                            except Exception as error:
+                                self._stop_picture()
+                                if self.session is not None:
+                                    self.session.stop()
+                                    self.session = None
+                                self.status.set("Unable to start after model setup.")
+                                messagebox.showerror("Cannot start A2A", str(error), parent=self.root)
+                        self._update_controls()
+                        break
+            except queue.Empty:
+                pass
         if self.session:
             try:
                 while True:
@@ -466,6 +571,15 @@ def main() -> None:
         # Exercise the caption widget without touching audio devices or model workers.
         from types import SimpleNamespace
 
+        root.geometry("640x480")
+        root.update()
+        assert root.winfo_width() <= 640 and root.winfo_height() <= 480
+        assert window.page.bbox("all")[3] > window.page.winfo_height()
+        window.page.yview_moveto(1.0)
+        root.update()
+        assert window.captions.winfo_rooty() + window.captions.winfo_height() <= window.page.winfo_rooty() + window.page.winfo_height()
+        for control in (window.source_box, window.refresh_button, window.device_box, window.start_button, window.listen_box):
+            assert control.winfo_rootx() + control.winfo_width() <= window.page.winfo_rootx() + window.page.winfo_width()
         assert root.cget("background") == BG and window.captions.cget("background") == CARD
         window._caption({"caption": "target.final", "text": "Synthetic caption."})
         assert "Synthetic caption." in window.captions.get("1.0", "end")

@@ -364,6 +364,7 @@ class Driver:
         self.prepared_voices: dict[str, PreparedVoice] = {}
         self.acquires_reference = False
         self.reference_policies: dict[SpeakerID, ReferencePolicy] = {}
+        self.gufo_reference_frontier: dict[SpeakerID, int] = {}
         self.preparing_reference = False
         self.pending_references: list[ReferencePlan] = []
         self.deferred_references: list[tuple] = []
@@ -457,6 +458,21 @@ class Driver:
             return
         policy = ReferencePolicy(default)
         candidates = policy.reference_candidates(h)
+        if self.o.asr_device == "gufo" and self.o.clone_mode == "xvector" and multi:
+            # For untimed Gufo text, the tracker supplies reference audio separately below.
+            self.recognizer.reference_span(h.utterance)
+            return
+        if not candidates and self.o.asr_device == "gufo" and self.o.clone_mode == "xvector":
+            # Gufo returns no word timestamps. Its VAD interval is real capture timing,
+            # and each candidate still has to pass the normal speaker-coverage checks.
+            reference_span = self.recognizer.reference_span(h.utterance)
+            if reference_span is not None and reference_span.duration_seconds <= policy.config.max_seconds:
+                if multi:
+                    self.deferred_references.append((h, reference_span, self.now))
+                    self.offer_deferred_references()
+                else:
+                    self.offer_reference(h, reference_span, default)
+                return
         if not candidates:
             self._incr("reference_rejected_no_timing")
             self.publish_voice_progress(default, "collecting", reason="no_timing")
@@ -535,7 +551,7 @@ class Driver:
         # A pinned session voice is never upgraded: the actor sounds the same all session.
         return ReferencePolicy(speaker, ReferencePolicyConfig(
             allow_upgrade=not self.pipeline.config.pin_speaker_profiles,
-            allow_empty_text=self.o.asr == "audio",
+            allow_empty_text=self.o.asr == "audio" or (self.o.asr_device == "gufo" and self.o.clone_mode == "xvector"),
             min_voice_share_db=(-10.0 if self.o.background and self.o.reference_isolation
                                 and self.o.asr == "audio" else None)))
 
@@ -544,6 +560,16 @@ class Driver:
         are ready at once (the system voice is cast by pitch); a clone waits for a reference."""
         if isinstance(event, SpeakerAssign):
             self.try_remembered_voice(event.speaker)
+            if self.acquires_reference and self.o.asr_device == "gufo" and self.o.clone_mode == "xvector":
+                # The tracker's actual labeled audio, not a guessed word timestamp. Never
+                # include an unlabeled interval or one attributed to competing speakers.
+                start = max(event.span.start, self.gufo_reference_frontier.get(event.speaker, 0))
+                if start < event.span.end:
+                    span = SourceSpan(start, event.span.end)
+                    coverage = self.pipeline.speaker_coverage(span)
+                    if coverage and coverage[0] == event.speaker and coverage[2] >= 0.7 and coverage[1] >= 0.9 * coverage[2]:
+                        self.gufo_reference_frontier[event.speaker] = span.end
+                        self.offer_reference(ASRHypothesis(span.start, (), True, span.end), span, event.speaker)
         if not isinstance(event, SpeakerAssign) or event.speaker in self.known_speakers:
             return
         speaker = event.speaker

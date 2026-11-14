@@ -3,16 +3,30 @@
 from __future__ import annotations
 
 import collections
+import os
+import shutil
 import sys
 import threading
 import time
 
 import numpy as np
 
+from .. import REPO_ROOT
 from ..core.types import ASRHypothesis, ASRToken, SourceSpan, SpeechEnd, SpeechStart, TranslationCandidate
 from ..models.base import AdapterError
 from .model_paths import installed_model
 from .protocol import WorkerProcess
+
+
+def gufo_executable() -> str:
+    configured = os.environ.get("A2A_GUFO_EXE")
+    config = REPO_ROOT / ".local" / "gufo-exe.txt"
+    if not configured and config.is_file():
+        configured = config.read_text(encoding="utf-8").strip()
+    executable = configured or shutil.which("gufo")
+    if not executable or not os.path.isfile(executable):
+        raise AdapterError("Gufo executable not found; set A2A_GUFO_EXE to its path")
+    return executable
 
 
 def derived_translation(model_id: str, quantization: str | None = None, doc: dict | None = None):
@@ -55,16 +69,21 @@ class _Worker:
         self._failure = None
         self.device = None
         self.note = None
-        argv = [sys.executable, "-m", "a2a_runtime.workers.speech_worker", stage,
-                                      "--path", str(path), "--device", device,
-                                      "--source", source, "--target", target]
-        if research_text:
-            argv.append("--debug-errors")
-        if reserve_bytes > 0:
-            argv += ["--reserve-mb", str(reserve_bytes // 1024**2)]
+        if device == "gufo":
+            if stage == "mt":
+                path = path / "Qwen3.8-27B-UD-Q4_K_XL.gguf"
+            argv = [sys.executable, "-m", "a2a_runtime.workers.gufo_worker", stage,
+                    "--path", str(path), "--exe", gufo_executable(), "--source", source, "--target", target]
+        else:
+            argv = [sys.executable, "-m", "a2a_runtime.workers.speech_worker", stage,
+                    "--path", str(path), "--device", device, "--source", source, "--target", target]
+            if research_text:
+                argv.append("--debug-errors")
+            if reserve_bytes > 0:
+                argv += ["--reserve-mb", str(reserve_bytes // 1024**2)]
         if load_gate is not None:
             argv.append("--wait-load")
-        if stage == "mt":
+        if stage == "mt" and device != "gufo":
             derived, derived_int8 = derived_translations(model)
             if derived is not None:
                 argv += ["--derived", str(derived)]
@@ -145,13 +164,16 @@ class WhisperRecognizer(_Worker):
         self._partial = None
         self._hypotheses = collections.deque()
         self._since_partial = 0
+        self._voice_start = None
+        self._voice_end = None
+        self._reference_spans = {}
         self.dropped_finals = 0
         self.forced_splits = 0
         super().__init__("asr", model, device, language.whisper_code, language.whisper_code, research_text=research_text,
                          stop_event=stop_event)
         # Re-decode the growing utterance twice a second on a GPU; LocalAgreement-2 commits a
         # key once two consecutive hypotheses agree on it, so cadence sets commit latency.
-        self.partial_samples = 8_000 if (self.device or "").startswith("cuda") else self.PARTIAL_SAMPLES
+        self.partial_samples = 8_000 if (self.device or "").startswith(("cuda", "gufo")) else self.PARTIAL_SAMPLES
 
     @property
     def pending(self):
@@ -162,8 +184,11 @@ class WhisperRecognizer(_Worker):
         if isinstance(event, SpeechStart):
             self._speech = True
             self._has_speech = True
+            self._voice_start = event.sample
+            self._voice_end = None
         elif isinstance(event, SpeechEnd):
             self._speech = False
+            self._voice_end = event.sample
             # A short utterance can end before the first partial has returned. The
             # reducer cannot request finalization until it has seen a hypothesis.
             self.request_finalize()
@@ -191,8 +216,11 @@ class WhisperRecognizer(_Worker):
         samples = np.concatenate(tuple(self._chunks)) if self._chunks else np.empty(0, dtype="<f4")
         start = max(0, self._frontier - len(samples) * 3)
         self._next_id += 1
+        ref_start = max(start, self._voice_start if self._voice_start is not None else start)
+        ref_end = min(self._frontier, self._voice_end if self._voice_end is not None else self._frontier)
         return {"id": self._next_id, "utterance": self._utterance, "frontier": self._frontier,
-                "start": start, "final": final, "audio": samples.tobytes()}
+                "start": start, "final": final, "audio": samples.tobytes(),
+                "reference_start": ref_start, "reference_end": max(ref_start, ref_end)}
 
     def _split_long_utterance(self):
         """Finalize everything before the quietest 100 ms of the last three seconds and keep
@@ -209,6 +237,7 @@ class WhisperRecognizer(_Worker):
         self._frontier = frontier - len(rest) * 3
         self._queue_final()
         self._frontier = frontier
+        self._voice_start = self._frontier - len(rest) * 3
         self._chunks = collections.deque([rest])
         self._samples = len(rest)
         self._has_speech = True
@@ -256,10 +285,17 @@ class WhisperRecognizer(_Worker):
                 return
             tokens = []
             for word in event.get("words", []):
-                start = min(job["frontier"], max(job["start"], job["start"] + int(float(word["start"]) * 48_000)))
-                end = min(job["frontier"], max(start, job["start"] + int(float(word["end"]) * 48_000)))
-                tokens.append(ASRToken(str(word["text"]), SourceSpan(start, end)))
+                if "start" not in word or "end" not in word:
+                    tokens.append(ASRToken(str(word["text"])))
+                else:
+                    start = min(job["frontier"], max(job["start"], job["start"] + int(float(word["start"]) * 48_000)))
+                    end = min(job["frontier"], max(start, job["start"] + int(float(word["end"]) * 48_000)))
+                    tokens.append(ASRToken(str(word["text"]), SourceSpan(start, end)))
             if tokens:
+                if job["final"] and (self.device or "").startswith("gufo") and job["reference_end"] > job["reference_start"]:
+                    self._reference_spans[job["utterance"]] = SourceSpan(job["reference_start"], job["reference_end"])
+                    while len(self._reference_spans) > self.MAX_HYPOTHESES:
+                        self._reference_spans.pop(next(iter(self._reference_spans)))
                 if len(self._hypotheses) >= self.MAX_HYPOTHESES:
                     self._exit("recognition consumer fell behind")
                     return
@@ -272,6 +308,11 @@ class WhisperRecognizer(_Worker):
             self._hypotheses.clear()
             return out
 
+    def reference_span(self, utterance):
+        """Detected VAD interval, not recognizer word timing; consume it once."""
+        with self._lock:
+            return self._reference_spans.pop(utterance, None)
+
     def reset(self):
         # The driver tears down on a discontinuity; stale replies cannot be used in a new epoch.
         with self._lock:
@@ -283,6 +324,8 @@ class WhisperRecognizer(_Worker):
             self._hypotheses.clear()
             self._samples = self._since_partial = 0
             self._has_speech = self._speech = False
+            self._voice_start = self._voice_end = None
+            self._reference_spans.clear()
 
 
 class LLMTranslator(_Worker):
