@@ -57,8 +57,8 @@ def visual_studio() -> Path:
     if not vswhere.exists():
         raise SystemExit("vswhere.exe not found: install Visual Studio 2022 with the 'Desktop development with C++' workload")
     path = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires",
-                           "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
-                          capture_output=True, text=True, check=True).stdout.strip()
+                           "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath", "-utf8"],
+                          capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
     if not path:
         raise SystemExit("no Visual Studio installation with the C++ x64 tools was found")
     return Path(path)
@@ -80,7 +80,8 @@ def build_windows(out: Path, debug: bool) -> Path:
     with tempfile.TemporaryDirectory(prefix="a2a-native-") as tmp:
         tmpdir = Path(tmp)
         defs = tmpdir / "a2a_rt.def"
-        defs.write_text("LIBRARY a2a_rt\nEXPORTS\n" + "".join(f"    {n}\n" for n in exported_symbols(True)))
+        defs.write_text("LIBRARY a2a_rt\nEXPORTS\n" + "".join(f"    {n}\n" for n in exported_symbols(True)),
+                        encoding="utf-8")
         commands = []
         objects = []
         for src in C_SOURCES:
@@ -98,9 +99,11 @@ def build_windows(out: Path, debug: bool) -> Path:
             link.append("/DEBUG")
         commands.append(subprocess.list2cmdline(link))
         script = tmpdir / "build.cmd"
-        script.write_text("@echo off\r\n" + f'call "{vcvars}" >nul || exit /b 1\r\n'
-                          + "".join(f"{c} || exit /b 1\r\n" for c in commands))
-        result = subprocess.run(["cmd", "/d", "/c", str(script)], capture_output=True, text=True)
+        script.write_text("@echo off\r\nchcp 65001 >nul\r\n" + f'call "{vcvars}" >nul || exit /b 1\r\n'
+                          + "".join(f"{c} || exit /b 1\r\n" for c in commands),
+                          encoding="utf-8", newline="")
+        result = subprocess.run(["cmd", "/d", "/c", str(script)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
         if result.returncode != 0:
             sys.stderr.write(result.stdout + result.stderr)
             raise SystemExit(f"native build failed ({compiler})")

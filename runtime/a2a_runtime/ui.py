@@ -389,12 +389,15 @@ class A2AWindow:
 
     def _live_status(self) -> str:
         if self.mode.get() == "captions":
-            return "Captions live · Original audio remains on."
-        if self.playback.get() == "original":
-            return "Listening to original audio · Translation continues."
-        if self.mode.get() == "system":
-            return "Listening to translated speech in system voices."
-        return "Listening to translated voice · Waiting for each speaker's voice if needed."
+            status = "Captions live · Original audio remains on."
+        elif self.playback.get() == "original":
+            status = "Listening to original audio · Translation continues."
+        elif self.mode.get() == "system":
+            status = "Listening to translated speech in system voices."
+        else:
+            status = "Listening to translated voice · Waiting for each speaker's voice if needed."
+        warning = self.loading.warning
+        return f"{warning} · {status}" if warning else status
 
     def _status_update(self, message: str) -> None:
         if self.loading.update(message):
@@ -405,7 +408,8 @@ class A2AWindow:
             self.progress["value"] = 0
             self.status.set(self._live_status())
         elif message.startswith("voice profile"):
-            self.status.set("Voice prepared · Translation is running.")
+            warning = self.loading.warning
+            self.status.set((f"{warning} · " if warning else "") + "Voice prepared · Translation is running.")
         elif self.loading_started is None:
             self.status.set(message)
 

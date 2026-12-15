@@ -107,7 +107,8 @@ def test_rnnoise_worker_streams_aligned_voice_and_bed():
     separator = RNNoiseSeparator([str(PYTHON), str(WORKER)])
     try:
         t = np.arange(1_920, dtype=np.float32) / 48_000
-        separator.separate((0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32))
+        source = (0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        separator.separate(source)
         blocks = []
         for _ in range(100):
             blocks += separator.drain()
@@ -121,6 +122,11 @@ def test_rnnoise_worker_streams_aligned_voice_and_bed():
             assert np.isfinite(voice).all() and np.isfinite(bed).all()
             assert np.max(np.abs(voice)) <= 1 and np.max(np.abs(bed)) <= 1
         assert np.max(np.abs(blocks[0][0])) == 0
+        # The voice and residual must reconstruct the same delayed source frame.
+        # Comparing against the current frame masks a one-frame subtraction error.
+        for index, (voice, bed) in enumerate(blocks):
+            expected = np.zeros(480, dtype=np.float32) if index == 0 else source[(index - 1) * 480:index * 480]
+            assert np.allclose(voice + bed, expected, atol=1e-6)
         separator.reset()
     finally:
         separator.shutdown()

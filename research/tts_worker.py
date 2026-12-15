@@ -480,6 +480,8 @@ class TorchBackend:
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         os.environ["TOKENIZERS_PARALLELISM"] = "false"
+        # Weight-loading progress bars share the host's stderr and split its status lines.
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         from voice_clone import verified_model  # verifies every manifest hash
         from voice_models import selection
 
