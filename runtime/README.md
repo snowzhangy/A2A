@@ -144,6 +144,14 @@ Models load before capture starts, so leave the source running during startup. T
 recognition, translation, and voice workers start together, so their imports and weight
 checks overlap. Each still claims GPU memory in turn: translation sizes itself once
 recognition is resident, and the voice loads its weights once translation has sized itself.
+On the reference PC (11 December 2026, Unreal Editor holding 10 GB of the GPU) recognition is
+ready after 11–12 s and the voice after 24–26 s. The voice worker spends most of that importing
+torch and transformers. `uv sync` writes their bytecode (`compile-bytecode` in
+`pyproject.toml`); without it, a per-user `PYTHONDONTWRITEBYTECODE` recompiled them at every
+start (+4.6 s for OmniVoice alone). Loading torch's 4 GB of DLLs takes 0.5 s or, intermittently,
+11 s for the same files, most likely on-access antivirus scanning; an exclusion for
+`runtime\.venv` is the owner's decision. When Automatic puts a stage on the CPU because other
+applications hold the GPU, the desktop status says so for the whole session.
 Every duck
 is journaled to `.local/state/silenced-sessions.json`, and a detached guard restores it if
 the pipeline dies. If a source is ever left quiet, run

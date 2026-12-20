@@ -38,6 +38,39 @@ HALLUCINATIONS = ("感谢观看", "感謝觀看", "谢谢观看", "謝謝觀看"
                   "thanks for watching", "thank you for watching", "subtitles by", "please subscribe")
 
 
+# "Mandarin" alone names a spoken language, not a script: the model then mixes in traditional
+# characters now and then, which the voice reads differently.
+LANGUAGE_NAMES = {"Mandarin": "Simplified Chinese (Mandarin)"}
+
+
+def translation_instruction(source: str, target: str) -> str:
+    """The system prompt for one committed piece of live speech. The commit policy cuts speech
+    at commas and sentence ends (median 1.1 s of English in desktop sessions), so the model is
+    told it continues a running translation: an unfinished piece stays unfinished instead of
+    becoming its own sentence, and the result is kept short enough to speak in the time the
+    original took. On self-written English and Mandarin talks this gave 3-6% shorter targets
+    than a plain "translate the final message" instruction, with the same meaning."""
+    target = LANGUAGE_NAMES.get(target, target)
+    return (f"You are a live interpreter dubbing {source} speech into spoken {target}. The speech arrives "
+            "in short pieces of an ongoing talk, and the earlier turns are the pieces already interpreted. "
+            "Translate only the newest piece so that, spoken right after the earlier translations, it "
+            "continues them naturally. If the piece is an unfinished sentence, translate it as an unfinished "
+            "phrase. Keep it as short as natural speech allows, since it must be spoken in about the time "
+            "the original took, and leave out filler words and false starts. Preserve meaning, negation, "
+            "names, and numbers exactly. Return only the translation: no notes, quotes, or explanations, "
+            "and never repeat earlier turns.")
+
+
+def translation_messages(source: str, target: str, text: str, context=(), glossary=()) -> list[dict]:
+    messages = [{"role": "system", "content": translation_instruction(source, target)}]
+    for pair in list(context)[-4:]:
+        messages.extend([{"role": "user", "content": pair[0]}, {"role": "assistant", "content": pair[1]}])
+    if glossary:
+        messages.append({"role": "system", "content": "Terminology: " + "; ".join(f"{a} = {b}" for a, b in glossary)})
+    messages.append({"role": "user", "content": text})
+    return messages
+
+
 def _phrase_key(text: str) -> str:
     return "".join(c for c in text.lower() if c.isalnum())  # Han characters are alphanumeric
 
@@ -214,6 +247,7 @@ def main() -> None:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"  # progress bars would split the host's status lines
     note = None
     try:
         if args.stage == "asr":
@@ -305,18 +339,8 @@ def main() -> None:
                             words.append({"text": segment.text, "start": segment.start, "end": segment.end})
                     channel.send({"ev": "result", "id": request["id"], "words": words})
                 else:
-                    context = request.get("context", [])
-                    glossary = request.get("glossary", [])
-                    instruction = (f"You are a simultaneous interpreter. Translate the user's {args.source} speech "
-                                   f"into natural spoken {args.target}. Return only the translation of the final "
-                                   "message: no notes, quotes, or explanations. Preserve meaning, negation, names, "
-                                   "and numbers exactly. Earlier turns are context; never repeat them.")
-                    messages = [{"role": "system", "content": instruction}]
-                    for pair in context[-4:]:
-                        messages.extend([{"role": "user", "content": pair[0]}, {"role": "assistant", "content": pair[1]}])
-                    if glossary:
-                        messages.append({"role": "system", "content": "Terminology: " + "; ".join(f"{a} = {b}" for a, b in glossary)})
-                    messages.append({"role": "user", "content": request["text"]})
+                    messages = translation_messages(args.source, args.target, request["text"],
+                                                    request.get("context", []), request.get("glossary", []))
                     text, complete = translate(messages)
                     channel.send({"ev": "result", "id": request["id"], "text": text, "complete": bool(complete)})
             except Exception as error:

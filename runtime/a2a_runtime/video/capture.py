@@ -56,8 +56,9 @@ class DelayedCapture:
                 pixels = frame.frame_buffer
                 if pixels.ndim != 3 or pixels.shape[2] != 4:
                     raise RuntimeError("unsupported Windows capture pixel format")
-                rgb = cv2.cvtColor(pixels, cv2.COLOR_BGRA2RGB)
-                ok, encoded = cv2.imencode(".jpg", rgb, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                # OpenCV's JPEG encoder expects BGR, matching its decoder below.
+                bgr = cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
+                ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 if not ok:
                     raise RuntimeError("could not compress captured frame")
                 item = DelayedFrame(self.clock() + self.offset_ns, len(encoded), True, encoded.tobytes())

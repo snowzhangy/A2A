@@ -16,8 +16,10 @@ def main() -> None:
 
     channel = WorkerChannel()
     separator = RNNoise(48_000)
-    original = np.zeros(0, dtype=np.float32)
     latency = 480
+    # RNNoise emits its first input frame one frame later. Delay the matching mix by
+    # the same amount before subtraction or the residual retains much of the voice.
+    original = np.zeros(latency, dtype=np.float32)
     channel.send({"ev": "ready", "model": "rnnoise-xiph", "latency_samples": latency, "frame_samples": 480})
     while True:
         frame = channel.receive()
@@ -28,7 +30,7 @@ def main() -> None:
             op = request.get("op")
             if op == "reset":
                 separator.reset()
-                original = np.zeros(0, dtype=np.float32)
+                original = np.zeros(latency, dtype=np.float32)
                 continue
             if op != "separate":
                 raise ValueError("unknown separator request")

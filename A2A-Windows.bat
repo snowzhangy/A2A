@@ -1,6 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+rem Let Python cache A2A's compiled modules even when another tool turned that off for this user.
+set "PYTHONDONTWRITEBYTECODE="
 if not exist "runtime\.venv\Scripts\pythonw.exe" (
     echo A2A's Windows environment is not installed yet.
     echo Run: uv sync --project runtime --locked --extra gpu --extra video

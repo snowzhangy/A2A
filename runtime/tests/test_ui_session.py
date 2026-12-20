@@ -255,6 +255,7 @@ def test_ui_process_reads_captions_and_sends_playback_and_stop(monkeypatch, tmp_
         "import json, sys\n"
         "print(json.dumps({'ev':'commit.target','caption':'target.final','text':'Hello'}), flush=True)\n"
         "print('loading model 100%\\ra2a-pipeline: translator ready', file=sys.stderr, flush=True)\n"
+        "print('Loading weights: 46%| 144/313 [00:00<00:00]a2a-pipeline: recognizer ready', file=sys.stderr, flush=True)\n"
         "for line in sys.stdin:\n"
         "    print('a2a-pipeline: command ' + line.strip(), file=sys.stderr, flush=True)\n"
         "    if line.strip() == 'stop': break\n", encoding="utf-8")
@@ -281,6 +282,7 @@ def test_ui_process_reads_captions_and_sends_playback_and_stop(monkeypatch, tmp_
                 pass
         assert ("status", "command original") in events
         assert ("status", "translator ready") in events
+        assert ("status", "recognizer ready") in events
         assert not (tmp_path / "unused.jsonl").exists()
     finally:
         if session.poll() is None:
@@ -305,6 +307,11 @@ def test_loading_status_names_every_stage_still_loading():
     stages.update("voice worker ready: omnivoice-0.6b-torch@c5fdb5ccb189, load 9.1 s, warm-up 1.3 s")
     assert stages.text == "Starting audio"
     assert not stages.update("tapping System audio, output SPDIF")
+    assert stages.warning is None
+    busy = LoadingStages()
+    busy.update("translator ready: cpu (insufficient free GPU memory for translation; use --mt-device cuda "
+                "to override; ctranslate2 int8)")
+    assert busy.warning.startswith("GPU busy: translation running on the CPU")
     system = LoadingStages()
     system.update("starting the Windows system voice (plumbing; speaker identity is not preserved)")
     assert system.text == "Loading voice model"

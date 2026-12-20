@@ -13,7 +13,8 @@ from a2a_runtime.core.direction import TranslationDirection, TranslationLanguage
 from a2a_runtime.core.types import AudioFrame16k, SourceSpan, SpeakerAssign, SpeakerID, SpeechEnd, SpeechStart, TranslationRequest, UnitID
 from a2a_runtime.models.base import AdapterError
 from a2a_runtime.workers import protocol, speech
-from a2a_runtime.workers.speech_worker import asr_auto_device, free_after_reserve, mt_auto_cuda, mt_ct2_compute
+from a2a_runtime.workers.speech_worker import (asr_auto_device, free_after_reserve, mt_auto_cuda, mt_ct2_compute,
+                                              translation_messages)
 
 
 class FakeWorker:
@@ -497,3 +498,17 @@ def test_two_voice_workers_still_load_after_recognition_and_translation():
     load_stages(_stage_options("--tts", "clone", "--fluent", "--dual-clone"), threading.Event(), [],
                 (maker("asr"), maker("mt"), maker("tts")))
     assert order[-2:] == ["tts", "tts ready"] and order.index("tts") > max(order.index("asr ready"), order.index("mt ready"))
+
+
+def test_translation_prompt_names_the_script_and_keeps_the_running_conversation():
+    context = [(f"s{i}", f"t{i}") for i in range(6)]
+    messages = translation_messages("English", "Mandarin", "next piece", context, [("Rotterdam", "\u9e7f\u7279\u4e39")])
+    system = messages[0]["content"]
+    assert messages[0]["role"] == "system" and "Simplified Chinese (Mandarin)" in system
+    assert "unfinished" in system and "never repeat earlier turns" in system
+    # The last four pairs as earlier turns, then terminology, then the piece to translate.
+    assert [m["content"] for m in messages[1:9]] == ["s2", "t2", "s3", "t3", "s4", "t4", "s5", "t5"]
+    assert messages[9] == {"role": "system", "content": "Terminology: Rotterdam = \u9e7f\u7279\u4e39"}
+    assert messages[10] == {"role": "user", "content": "next piece"}
+    english = translation_messages("Mandarin", "English", "x")
+    assert "into spoken English" in english[0]["content"] and len(english) == 2

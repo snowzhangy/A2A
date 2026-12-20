@@ -35,3 +35,35 @@ def test_single_oversized_group_is_kept():
     queue = DelayedFrameQueue(150)
     queue.push(frame(0, True, 200))
     assert queue.count == 1
+
+
+def test_capture_round_trip_preserves_red_and_blue(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pytest
+
+    pytest.importorskip("cv2")
+    from a2a_runtime.video.capture import DelayedCapture
+
+    class FakeCapture:
+        def __init__(self, **kwargs):
+            self.events = {}
+
+        def event(self, callback):
+            self.events[callback.__name__] = callback
+            return callback
+
+        def start_free_threaded(self):
+            # Solid red in the BGRA format delivered by Windows Graphics Capture.
+            pixels = np.zeros((16, 16, 4), dtype=np.uint8)
+            pixels[:, :, 2:] = 255
+            self.events["on_frame_arrived"](SimpleNamespace(frame_buffer=pixels), None)
+            return self
+
+    monkeypatch.setitem(sys.modules, "windows_capture", SimpleNamespace(WindowsCapture=FakeCapture))
+    capture = DelayedCapture(1, 0, clock=lambda: 1)
+    capture.start()
+    pixel = capture.take_due()[0, 0]
+    assert pixel[0] > 240 and pixel[1] < 15 and pixel[2] < 15

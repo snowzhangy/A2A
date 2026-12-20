@@ -257,6 +257,8 @@ class LoadingStages:
     def __init__(self) -> None:
         self.pending: set[str] = set()
         self.started = False
+        # Stages that Automatic put on the CPU because other applications held the GPU.
+        self.on_cpu: list[str] = []
 
     def update(self, message: str) -> bool:
         """True when `message` was a start-up line."""
@@ -272,8 +274,20 @@ class LoadingStages:
         for prefix, stage in self.READY:
             if message.startswith(prefix):
                 self.pending.discard(stage)
+                if "insufficient free GPU memory" in message and stage not in self.on_cpu:
+                    self.on_cpu.append(stage)
                 return True
         return False
+
+    @property
+    def warning(self) -> str | None:
+        """Why a session that started may still lag. The ready line names the CPU fallback, but
+        the live status replaced it at once, so a session fell behind with no visible reason."""
+        names = [stage for stage in self.ORDER if stage in self.on_cpu]
+        if not names:
+            return None
+        return (f"GPU busy: {' and '.join(names)} running on the CPU, so lines will lag. "
+                "Close GPU-heavy apps or choose System voice, then restart")
 
     @property
     def text(self) -> str:
@@ -354,8 +368,13 @@ class PipelineProcess:
                     self._offer("event", event)
             else:
                 # Model libraries print progress with carriage returns, sometimes sharing
-                # a line with a later pipeline status. Do not lose the status in that output.
+                # a line with a later pipeline status, and a worker's partial progress line can
+                # run straight into the pipeline's own ("...it/s]a2a-pipeline: translator
+                # ready"). Do not lose the status in that output.
                 for part in line.split("\r"):
+                    status = part.find("a2a-pipeline:")
+                    if status > 0:
+                        part = part[status:]
                     diagnostic = diagnostic_message(part)
                     if diagnostic and (self.last_failure is None or diagnostic.startswith(("GPU memory", "NVIDIA"))):
                         self.last_failure = diagnostic
