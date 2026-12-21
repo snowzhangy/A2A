@@ -56,7 +56,8 @@ class DelayedCapture:
                 pixels = frame.frame_buffer
                 if pixels.ndim != 3 or pixels.shape[2] != 4:
                     raise RuntimeError("unsupported Windows capture pixel format")
-                # OpenCV's JPEG encoder expects BGR, matching its decoder below.
+                # OpenCV's JPEG encoder takes BGR; convert to RGB only after decoding
+                # for the Pillow/Tk presenter. Encoding RGB here swaps red and blue.
                 bgr = cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
                 ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 if not ok:

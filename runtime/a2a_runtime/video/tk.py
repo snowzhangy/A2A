@@ -21,8 +21,12 @@ class DelayedPictureWindow:
         self.label = tk.Label(self.window, bg="black", fg="#a4b1c7",
                               text="Waiting for the delayed picture…", font=("Segoe UI", 12))
         self.label.pack(fill="both", expand=True)
-        capture.start()
-        self.window.after(15, self._present)
+        try:
+            capture.start()
+            self.window.after(15, self._present)
+        except Exception:
+            self.stop()
+            raise
 
     def _present(self) -> None:
         if self.closed:

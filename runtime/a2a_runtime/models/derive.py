@@ -25,16 +25,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-import yaml
-
 from .. import REPO_ROOT
+from .manifest import load_manifest
 
 STAMP = ".a2a-derived.json"
 DERIVED_ROOT = REPO_ROOT / ".local" / "derived"
 
 
 def _manifest() -> dict:
-    return yaml.safe_load((REPO_ROOT / "models" / "manifest.yaml").read_text(encoding="utf-8"))
+    return load_manifest(REPO_ROOT)
 
 
 def _sha256(path: Path) -> str:

@@ -16,9 +16,10 @@ def main() -> None:
 
     channel = WorkerChannel()
     separator = RNNoise(48_000)
-    latency = 480
-    # RNNoise emits its first input frame one frame later. Delay the matching mix by
-    # the same amount before subtraction or the residual retains much of the voice.
+    # RNNoise returns each frame two frames later: one of overlap and one of lookahead. Delay
+    # the matching mix by the same amount before subtraction. One frame off, the bed holds the
+    # voice 3 dB louder than the source instead of 20 dB quieter.
+    latency = 960
     original = np.zeros(latency, dtype=np.float32)
     channel.send({"ev": "ready", "model": "rnnoise-xiph", "latency_samples": latency, "frame_samples": 480})
     while True:

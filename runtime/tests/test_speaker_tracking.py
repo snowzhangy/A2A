@@ -9,7 +9,7 @@ import numpy as np
 from a2a_runtime.core.types import AudioFrame16k, SourceSpan, SpeakerAssign, SpeakerID
 from a2a_runtime.media.voiceprint import Voiceprint, VoiceprintAnalyzer
 from a2a_runtime.models.fixtures import EnergyVAD
-from a2a_runtime.models.speaker_tracking import VoiceprintSpeakerTracker
+from a2a_runtime.models.speaker_tracking import TrackerConfig, VoiceprintSpeakerTracker
 
 VOWELS = [(730, 1090, 2440), (270, 2290, 3010), (300, 870, 2240), (530, 1840, 2480), (570, 840, 2410)]
 
@@ -102,3 +102,31 @@ def test_two_odd_segments_far_apart_do_not_make_a_speaker():
         parts += [voice(215, 1.18, 8, offset=turn) if odd else voice(115, 1, 8, offset=turn), GAP]
     labels = track(np.concatenate(parts), tracker)
     assert len(labels) == 11 and {s for s, _ in labels} == {SpeakerID("S1")}
+
+
+def test_a_passing_voice_gives_its_slot_to_a_new_speaker():
+    # Same fixture and expected IDs as SpeakerTrackingTests.swift. Prepared voices
+    # can outlive tracker slots, so recycling S3's slot must create S4.
+    regulars = [(100, 0.9), (260, 1.35)]
+    parts = [piece for turn in range(8)
+             for piece in (voice(*regulars[turn % 2], 8, offset=turn), GAP)]
+    parts += [piece for turn in range(2) for piece in (voice(300, 1.5, 8, offset=turn), GAP)]
+    opening = sum(map(len, parts)) * 3
+    parts.append(np.zeros(16_000 * 31, np.float32))
+    for turn in range(4):
+        parts += [voice(190, 0.8, 8, offset=turn), GAP, voice(*regulars[turn % 2], 8, offset=turn), GAP]
+    audio = np.concatenate(parts)
+
+    def run(stale_segments):
+        tracker = VoiceprintSpeakerTracker(TrackerConfig(max_speakers=3, stale_segments=stale_segments))
+        labels = track(audio, tracker)
+        before = {s.raw_value for s, span in labels if span.end <= opening}
+        after = [s.raw_value for s, span in labels if span.start > opening]
+        assert tracker.speaker_count == 3
+        return before, after
+
+    before, after = run(4)
+    assert before == {"S1", "S2", "S3"}
+    assert after[1:] == ["S1", "S4", "S2", "S4", "S1", "S4", "S2"]
+    capped_before, capped_after = run(0)
+    assert capped_before == before and set(capped_after) <= before

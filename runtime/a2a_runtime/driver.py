@@ -33,6 +33,7 @@ from .core.types import (CANONICAL_SAMPLE_RATE, ASRHypothesis, ASRToken, AudioFr
                          PreparedVoice, ReferenceQuality, SourceSpan, SpeakerAssign, SpeakerID, UnitID, VoiceProfile)
 from .media import signal
 from .media.background_bed import BackgroundBed
+from .media.history import SampleHistory
 from .media.resampler import StreamingResampler
 from .media.wav import WAVStreamWriter
 from .models.base import AdapterError, DeliveryClip
@@ -140,10 +141,12 @@ class Source:
         on so playout finishes."""
         live = self.live
         wait_start = time.perf_counter()
-        while len(self._pending) < self.chunk:
+        while True:
             # A stop request ends the session at once; --seconds lets the tail finish playout.
             if self.stop_requested.is_set() or (until_stop and live.deadline_passed()):
                 return None
+            if len(self._pending) >= self.chunk:
+                break
             failure = live.health_check()
             if failure:
                 self.failure = failure
@@ -318,11 +321,10 @@ class Driver:
         self.bed = BackgroundBed(int(o.presentation_delay_ms / 1000 * CANONICAL)) if o.background else None
         self.background_frames = 0
         self.background_failed = False
-        self.voice_history = np.zeros(0, np.float32)
-        self.voice_history_start = 0
+        self.voice_history = SampleHistory()
         self.separator_input = np.zeros(0, np.float32)
         self.voice_lag = int(round(separator.latency_seconds * CANONICAL)) if separator else 0
-        self.separation_output = 0
+        self.voice_warmup = self.voice_lag
         self.segment_vad = vad_for(o) if o.asr == "audio" and o.background else None
         if self.segment_vad is not None:
             self.segment_vad.threshold_db = np.float32(o.vad_threshold_db - 5)
@@ -332,6 +334,8 @@ class Driver:
         self.recent_segments: list[SourceSpan] = []
         self.segment_frontier = 0
         self.last_capture_now = 0
+        self.input_peak = 0.0
+        self.next_level_ns = 0
         self.inbox: queue.SimpleQueue = queue.SimpleQueue()
         self.deliveries: list[_Delivery] = []
         self.seq = 0
@@ -368,11 +372,12 @@ class Driver:
         self.preparing_reference = False
         self.pending_references: list[ReferencePlan] = []
         self.deferred_references: list[tuple] = []
+        self.isolated_references: dict[tuple[SpeakerID, SourceSpan], tuple] = {}
         self.profile_log: list[dict] = []
-        self.history = np.zeros(0, np.float32)
-        self.history_start = 0
+        self.history = SampleHistory()
         self.reference_audio: dict[SpeakerID, dict[SourceSpan, np.ndarray]] = {}
         self.known_speakers: set[SpeakerID] = set()
+        self.recycled_speakers: set[SpeakerID] = set()
         # Opt-in research voice references (ADR-0006).
         self.voice_memory = None
         if o.voice_memory:
@@ -513,8 +518,8 @@ class Driver:
                 waiting.append((h, span, at))
         self.deferred_references = waiting
 
-    def offer_reference(self, h, span: SourceSpan, speaker: SpeakerID) -> None:
-        if speaker in self.memory_preparing or speaker in self.memory_reused:
+    def offer_reference(self, h, span: SourceSpan, speaker: SpeakerID, *, wait_for_isolation: bool = True) -> None:
+        if speaker in self.memory_preparing or speaker in self.memory_reused or speaker in self.recycled_speakers:
             return
         policy = self.reference_policies.get(speaker) or self.live_reference_policy(speaker)
         self.reference_policies[speaker] = policy
@@ -523,6 +528,15 @@ class Driver:
         isolated = self.separator is not None and self.o.reference_isolation
         pcm = self.voice_history_slice(span) if isolated else self.history_slice(span)
         if pcm is None:
+            # Speaker labels can arrive before the asynchronous separator has returned
+            # their audio. Keep the validated candidate until its whole voice span exists.
+            if (isolated and wait_for_isolation and not self.background_failed
+                    and span.start >= self.voice_history.start
+                    and span.end > self.voice_history.end):
+                key = (speaker, span)
+                if key in self.isolated_references or len(self.isolated_references) < 64:
+                    self.isolated_references.setdefault(key, (h, self.now))
+                    return
             reason = "not_voice" if isolated else "expired"
             self._incr(f"reference_rejected_{reason}")
             self.publish_voice_progress(speaker, "collecting", policy.accepted_seconds, reason)
@@ -546,6 +560,14 @@ class Driver:
                 self.pending_references.append(result)
             else:
                 self.prepare_reference(result)
+
+    def offer_isolated_references(self) -> None:
+        frontier = self.voice_history.end
+        for (speaker, span), (hypothesis, at) in list(self.isolated_references.items()):
+            if (span.end <= frontier or span.start < self.voice_history.start or self.background_failed
+                    or self.now - at >= 3_000_000_000):
+                del self.isolated_references[speaker, span]
+                self.offer_reference(hypothesis, span, speaker, wait_for_isolation=False)
 
     def live_reference_policy(self, speaker: SpeakerID) -> ReferencePolicy:
         # A pinned session voice is never upgraded: the actor sounds the same all session.
@@ -595,6 +617,29 @@ class Driver:
                 self.inbox.put(("voice_failed", speaker, f"{error}"))
 
         threading.Thread(target=run, daemon=True).start()
+
+    def release_voice(self, speaker: SpeakerID) -> None:
+        """The tracker gave this speaker's slot to someone else after 30 s without them, and
+        never reuses the ID. Workers hold a limited number of voices, so passing characters
+        must not push out a lead who is still in the film. The default speaker is kept: speech
+        that nobody is labeled for still falls back to that voice."""
+        if speaker == self.pipeline.config.default_speaker:
+            return
+        self.recycled_speakers.add(speaker)
+        self.reference_audio.pop(speaker, None)
+        self.reference_policies.pop(speaker, None)
+        self.gufo_reference_frontier.pop(speaker, None)
+        self.remembered_ids.pop(speaker, None)
+        self.memory_reused.discard(speaker)
+        self.memory_failed.discard(speaker)
+        self.isolated_references = {k: v for k, v in self.isolated_references.items() if k[0] != speaker}
+        self.pending_references = [p for p in self.pending_references if p.speaker != speaker]
+        release = getattr(self.synthesizer, "release", None)
+        for key in [k for k, voice in self.prepared_voices.items() if voice.speaker_id == speaker]:
+            voice = self.prepared_voices.pop(key)
+            self.prepared_lane_voices.pop(key, None)
+            if release is not None:
+                release(voice)
 
     def try_remembered_voice(self, speaker: SpeakerID) -> None:
         """Reuse a saved reference only after a conservative voice match (ADR-0006)."""
@@ -670,19 +715,10 @@ class Driver:
                                 sort_keys=True))
 
     def history_slice(self, span: SourceSpan) -> np.ndarray | None:
-        if span.start < self.history_start:
-            return None
-        lo = span.start - self.history_start
-        hi = min(len(self.history), span.end - self.history_start)
-        return self.history[lo:hi].copy() if lo < hi else None
+        return self.history.read(span)
 
     def voice_history_slice(self, span: SourceSpan) -> np.ndarray | None:
-        if span.start < self.voice_history_start:
-            return None
-        lo = span.start - self.voice_history_start
-        hi = min(len(self.voice_history), span.end - self.voice_history_start)
-        pcm = self.voice_history[lo:hi].copy() if lo < hi else None
-        return pcm if pcm is not None and len(pcm) == span.count else None
+        return self.voice_history.read(span, complete=True)
 
     def source_clock_frontier(self) -> int:
         elapsed = max(0, self.now - self.last_capture_now)
@@ -713,27 +749,29 @@ class Driver:
         if self.background_ring is not None:
             self.background_ring.skip(self.background_ring.readable)
 
-    def process_separation(self, samples: np.ndarray) -> list[SourceSpan]:
+    def process_separation(self, samples: np.ndarray | None) -> list[SourceSpan]:
         if self.separator is None or self.background_failed:
             return []
-        self.separator_input = np.concatenate([self.separator_input, samples])
-        complete = len(self.separator_input) // 480 * 480
-        if complete:
-            self.separator.separate(self.separator_input[:complete])
-            self.separator_input = self.separator_input[complete:].copy()
+        if samples is not None:
+            self.separator_input = np.concatenate([self.separator_input, samples])
+            complete = len(self.separator_input) // 480 * 480
+            if complete:
+                self.separator.separate(self.separator_input[:complete])
+                self.separator_input = self.separator_input[complete:].copy()
         segments: list[SourceSpan] = []
         for voice, bed in self.separator.drain():
+            # Voice and residual reconstruct the same delayed input frame. Trim
+            # the lookahead from both before using source offsets for restoration.
+            if self.voice_warmup:
+                skipped = min(self.voice_warmup, len(voice))
+                self.voice_warmup -= skipped
+                voice = voice[skipped:]
+                bed = bed[skipped:]
+                if not len(voice):
+                    continue
             self.bed.push(bed)
-            self.separation_output += len(voice)
-            if self.separation_output <= self.voice_lag:
-                continue  # discard separator cold-start lookahead, aligning voice to source time
-            corrected_start = self.separation_output - self.voice_lag - len(voice)
-            self.voice_history = np.concatenate([self.voice_history, voice])
-            keep = CANONICAL * 30
-            if len(self.voice_history) > keep + CANONICAL * 10:
-                drop = len(self.voice_history) - keep
-                self.voice_history_start += drop
-                self.voice_history = self.voice_history[drop:]
+            corrected_start = self.voice_history.end
+            self.voice_history.append(voice)
             if self.segment_vad is None:
                 continue
             span = SourceSpan(corrected_start, corrected_start + len(voice))
@@ -768,6 +806,20 @@ class Driver:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
 
+    def publish_input_level(self, chunk: np.ndarray | None) -> None:
+        """Peak of the mono inference input, at most four updates/s. Never persisted."""
+        if self.live is None or not self.o.events_stdout:
+            return
+        if chunk is not None:
+            self.input_peak = max(self.input_peak, signal.peak(chunk))
+        if self.now < self.next_level_ns:
+            return
+        peak = self.input_peak
+        self.input_peak = 0.0
+        self.next_level_ns = self.now + 250_000_000
+        level = None if peak == 0 else (0 if peak >= 0.999 else min(-1, round(signal.dbfs(peak))))
+        self._stdout(json.dumps({"ev": "input.level", "peak_dbfs": level}))
+
     # MARK: Reducer plumbing
 
     def send(self, inp) -> None:
@@ -791,7 +843,8 @@ class Driver:
                     if e.value("speaker_carried") is True:
                         self._incr("speaker_carried_units")
                 if o.events_stdout and e.kind in (TraceKind.STATE_CHANGE, TraceKind.ERROR, TraceKind.QUEUE_DEPTH,
-                                                  TraceKind.FALLBACK_ENTER, TraceKind.FALLBACK_EXIT, TraceKind.GAIN_RAMP):
+                                                  TraceKind.FALLBACK_ENTER, TraceKind.FALLBACK_EXIT, TraceKind.GAIN_RAMP,
+                                                  TraceKind.PLAY_START):
                     self._stdout(e.json_line())
             elif isinstance(effect, P.Caption):
                 if o.events_stdout:
@@ -919,7 +972,34 @@ class Driver:
             elif isinstance(action, Discard):
                 hy.discard()
 
+    def handle_device_change(self) -> None:
+        if self.live is None:
+            return
+        reason = self.live.take_discontinuity()
+        if not reason:
+            return
+        log(f"{reason}; translation restarts from the next phrase")
+        # This is the same source and resident workers. The reducer clears its
+        # profile map when it re-arms, but the workers still own these voices.
+        speakers = (self.known_speakers | {self.pipeline.config.default_speaker}) - self.recycled_speakers
+        profiles = [(s, self.pipeline.profile_version(s)) for s in sorted(speakers, key=lambda s: s.raw_value)]
+        self.send(P.Discontinuity(reason))
+        self.recognizer.reset()
+        self.to16k = StreamingResampler(CANONICAL, 16_000)
+        self.vad = vad_for(self.o)
+        self.speech_evidence = SpeechEvidence()
+        if self.tracker is not None:
+            self.tracker.discard_segment()
+        self.deferred_references.clear()
+        self.history.reset(self.src_frames)
+        self.reset_audio_translation()
+        for speaker, version in profiles:
+            if version is not None:
+                self.send(P.ProfileReady(speaker, version))
+
     def reset_audio_translation(self) -> None:
+        self.isolated_references.clear()
+        self.gufo_reference_frontier.clear()
         self.audio_segments = (AudioSegmentPolicy.sentences(self.o.presentation_delay_ms / 1000)
                                if self.o.asr == "audio" and self.o.sentence_units and self.o.background
                                and self.o.presentation_delay_ms > 0 else AudioSegmentPolicy())
@@ -930,10 +1010,13 @@ class Driver:
         self.recent_segments.clear()
         self.segment_frontier = self.src_frames
         if self.separator is not None:
-            self.separator.reset()
-            self.separation_output = self.src_frames
-            self.voice_history = np.zeros(0, np.float32)
-            self.voice_history_start = self.src_frames
+            try:
+                self.separator.reset()
+            except AdapterError:
+                # Its worker is gone. The health check in this step ends the session normally.
+                self.fail_background()
+            self.voice_warmup = self.voice_lag
+            self.voice_history.reset(self.src_frames)
             self.separator_input = np.zeros(0, np.float32)
             self.bed.reset(self.src_frames)
             self.background_ring.skip(self.background_ring.readable)
@@ -1074,6 +1157,18 @@ class Driver:
 
     def deliver(self, event: tuple) -> None:
         kind = event[0]
+        if kind in ("prepared", "remembered_ready", "voice_ready") and event[1].speaker_id in self.recycled_speakers:
+            # A late reply must not advertise a retired profile to the reducer
+            # or start a queued line just as its voice is being released.
+            voice = event[1]
+            if hasattr(self.synthesizer, "release"):
+                self.synthesizer.release(voice)
+            self.memory_preparing.discard(voice.speaker_id)
+            if kind == "prepared":
+                self.preparing_reference = False
+                if self.pending_references:
+                    self.prepare_reference(self.pending_references.pop(0))
+            return
         if kind == "input":
             inp = event[1]
             if isinstance(inp, P.Translation):
@@ -1147,17 +1242,20 @@ class Driver:
         elif kind == "remembered_failed":
             speaker = event[1]
             self.memory_preparing.discard(speaker)
+            if speaker in self.recycled_speakers:
+                return
             self.memory_failed.add(speaker)
             self._incr("reference_memory_failed")
             self.publish_voice_progress(speaker, "collecting")
         elif kind == "prepare_failed":
             speaker, version, message = event[1], event[2], event[3]
             self.preparing_reference = False
-            if version == 1:
+            if version == 1 and speaker not in self.recycled_speakers:
                 self.reference_policies[speaker] = self.live_reference_policy(speaker)
                 self.reference_audio.pop(speaker, None)
                 self.pending_references = [p for p in self.pending_references if p.speaker != speaker]
-            self.publish_voice_progress(speaker, "collecting")
+            if speaker not in self.recycled_speakers:
+                self.publish_voice_progress(speaker, "collecting")
             self._incr("reference_prepare_failed")
             log(f"voice profile v{version} failed: {message}" if self.o.research_text else f"voice profile v{version} failed")
             self.trace.emit(TraceEvent(self.now, self.o.session, self.pipeline.gate.epoch, self.pipeline.gate.generation,
@@ -1346,8 +1444,8 @@ class Driver:
                 and not self.translation_queue and not self.synthesis_queue and not self.plays and not self.held
                 and not getattr(self.recognizer, "pending", False))
 
-    def check_recognition_tail(self, tail: int, tail_frames: int) -> None:
-        if tail >= tail_frames and getattr(self.recognizer, "pending", False) and not self.runtime_failed:
+    def check_recognition_tail(self, tail: int, tail_frames: int, *, timed_out: bool = False) -> None:
+        if (timed_out or tail >= tail_frames) and getattr(self.recognizer, "pending", False) and not self.runtime_failed:
             self.runtime_failed = True
             log("recognition is still processing when the tail limit expired; increase --tail-seconds or use a faster device")
 
@@ -1355,6 +1453,9 @@ class Driver:
         """`synthetic`: silence that is not source time (a pause flush). It renders no output
         span of its own."""
         self.now = self.clock()
+        self.publish_input_level(chunk)
+        # Reset at the start of the first block, before recording its capture anchor.
+        self.handle_device_change()
         if chunk is not None:
             self.idle_since = None
             self.pause_flushed = False
@@ -1369,12 +1470,6 @@ class Driver:
         span = SourceSpan(start, self.src_frames)
         if chunk is not None:
             self.send(P.Captured(span))
-        if self.live is not None:
-            reason = self.live.take_discontinuity()
-            if reason:
-                log(f"{reason}; translation restarts from the next phrase")
-                self.send(P.Discontinuity(reason))
-                self.reset_audio_translation()
         if (not self.o.captions_only and self.o.tts != "clone" and not self.profile_ready
                 and start * 1_000 // CANONICAL >= self.o.profile_ready_ms):
             self.profile_ready = True
@@ -1384,14 +1479,11 @@ class Driver:
         if chunk is not None and self.source_writer:
             self.source_writer.append(chunk)
         if self.keeps_history:
-            self.history = np.concatenate([self.history, samples])
-            keep = CANONICAL * 30
-            if len(self.history) > keep + CANONICAL * 10:
-                drop = len(self.history) - keep
-                self.history_start += drop
-                self.history = self.history[drop:]
+            if self.history.end != start:
+                self.history.reset(start)
+            self.history.append(samples)
         elif len(self.history):
-            self.history = np.zeros(0, np.float32)
+            self.history.reset(span.end)
         if self.record_drain is not None:
             gate = self.pipeline.gate
             self.record_drain.drain(self.o.session, gate.epoch, gate.generation, float(self.out_rate), self.trace)
@@ -1413,15 +1505,24 @@ class Driver:
             for event in self.tracker.process(frame16, vad_events):
                 self.send(P.Speaker(event))
                 self.note_speaker(event)
+            for speaker in self.tracker.take_recycled():
+                self.release_voice(speaker)
+        self.process_workers(samples, frame16, vad_events)
+        self.finish_step(chunk, 0 if synthetic else frames)
+
+    def process_workers(self, samples=None, frame16=None, vad_events=None) -> None:
+        """Poll workers even when the system mix supplies no new audio. Results
+        from the last phrase and worker failures can arrive during a pause."""
         segments = []
+        prior_frontier = self.segment_frontier
         if self.separator is not None:
             try:
                 segments = self.process_separation(samples)
             except Exception:
                 self.fail_background()
-        elif self.o.asr == "audio":
-            segments = self.audio_segments.process(vad_events, span.end)
-        if self.o.asr == "audio":
+        elif self.o.asr == "audio" and frame16 is not None:
+            segments = self.audio_segments.process(vad_events, frame16.span.end)
+        if self.o.asr == "audio" and (frame16 is not None or self.segment_frontier != prior_frontier or segments):
             # The worker hears the span before the reducer commits it, hiding all but the last turn.
             self.feed_hy(segments)
             for segment in segments:
@@ -1432,21 +1533,26 @@ class Driver:
                     self.recent_segments.pop(0)
                 if self.restores_voice and self.lid is not None:
                     voice = self.voice_history_slice(segment)
-                    if voice is not None:
+                    try:
+                        if voice is None:
+                            raise AdapterError("isolated voice unavailable")
                         self.lid.identify(segment, voice)
-                    else:
+                    except AdapterError:
+                        # Identification behind by its whole queue costs this line its
+                        # passthrough check, never the session: it is translated as usual.
                         self._incr("lid_failed")
                 if self.acquires_reference:
                     h = ASRHypothesis(segment.start, (ASRToken("", segment),), True, segment.end)
                     self.acquire_reference(h)
             for closed in self.recent_segments:
                 self.send(P.FollowingSilence(closed, self.following_silence_seconds(closed)))
-            if self.lid is not None:
-                for source_span, matches in self.lid.drain():
-                    self._incr("lid_same_language" if matches else "lid_translate")
-                    self.send(P.SourceLanguage(source_span, matches))
-        else:
-            self.recognizer.accept(frame16)
+        if self.lid is not None:
+            for source_span, matches in self.lid.drain():
+                self._incr("lid_same_language" if matches else "lid_translate")
+                self.send(P.SourceLanguage(source_span, matches))
+        if self.o.asr != "audio":
+            if frame16 is not None:
+                self.recognizer.accept(frame16)
             for h in self.recognizer.drain_hypotheses():
                 if self.o.asr == "scripted" or self.speech_evidence.accepts(h):
                     self.send(P.Hypothesis(h))
@@ -1455,6 +1561,7 @@ class Driver:
                     self._incr("silence_hypotheses_rejected")
         if self.deferred_references:
             self.offer_deferred_references()
+        self.offer_isolated_references()
         for adapter, label in ((self.recognizer, "recognition"), (self.translator, "translation"),
                                (self.synthesizer, "voice worker"), (self.separator, "separator"),
                                (self.lid, "language identifier")):
@@ -1472,14 +1579,19 @@ class Driver:
         self.deliveries.sort()
         while self.deliveries and self.deliveries[0].at <= self.now:
             self.deliver(self.deliveries.pop(0).event)
+
+    def finish_step(self, chunk, frames: int, *, idle: bool = False) -> None:
         try:
             self.flush_bed()
         except AdapterError:
             self.fail_background()
-        self.render(samples if chunk is not None else None, 0 if synthetic else frames)
-        if self.now >= self.last_tick + 100_000_000:
-            self.last_tick = self.now
+        self.render(chunk, frames)
+        tick = self.now >= self.last_tick + 100_000_000
+        if idle or tick:
+            # Every input re-checks slots, so due phrases start within one idle step.
             self.send(P.TranslatedBacklog(self.translated_ring.readable / self.out_rate))
+        if tick:
+            self.last_tick = self.now
             self.send(P.Tick())
         if self.now >= self.last_resource + 1_000_000_000:
             self.last_resource = self.now
@@ -1490,6 +1602,7 @@ class Driver:
         """A period without capture. Model results, playout tracking, ticks and phrase slots still
         advance by the clock; nothing touches the source timeline, VAD, or tracker."""
         self.now = self.clock()
+        self.publish_input_level(None)
         # No frames is not silence: the phrase spoken just before a pause would stay open until
         # capture resumes and miss its slot. Once per pause, 0.6 s of silence closes it through
         # the usual VAD rules. It gets no capture anchor, so slots stay on captured time.
@@ -1503,34 +1616,14 @@ class Driver:
             self.idle_since = since
             self.pause_flushed = True
             return
+        self.handle_device_change()
         if self.controls is not None:
             mode = self.controls.take_latest()
             if mode is not None:
                 self.send(P.SetPlaybackMode(mode))
-        while True:
-            try:
-                event = self.inbox.get_nowait()
-            except queue.Empty:
-                break
-            self.deliver(event)
-        self.deliveries.sort()
-        while self.deliveries and self.deliveries[0].at <= self.now:
-            self.deliver(self.deliveries.pop(0).event)
+        self.process_workers()
         # The device renders on its own; a file replay renders the same span of output.
-        try:
-            self.flush_bed()
-        except AdapterError:
-            self.fail_background()
-        self.render(None, frames if self.live is None else 0)
-        # Every input re-checks slots, so due phrases start within one idle step.
-        self.send(P.TranslatedBacklog(self.translated_ring.readable / self.out_rate))
-        if self.now >= self.last_tick + 100_000_000:
-            self.last_tick = self.now
-            self.send(P.Tick())
-        if self.now >= self.last_resource + 1_000_000_000:
-            self.last_resource = self.now
-            self.emit_resource()
-        self.trace.flush()
+        self.finish_step(None, frames if self.live is None else 0, idle=True)
 
     def emit_resource(self) -> None:
         resident = _resident_bytes()
@@ -1540,6 +1633,32 @@ class Driver:
         self.trace.emit(TraceEvent(self.now, self.o.session, gate.epoch, gate.generation, TraceKind.RESOURCE_SAMPLE,
                                    (f_str("process", "pipeline"), f_int("phys_footprint_bytes", resident[0]),
                                     f_int("resident_bytes", resident[1]))))
+
+    def finish_live(self, source: Source, tail_frames: int) -> int:
+        """Drain a timed run. A paused system mix can deliver zero frames indefinitely."""
+        if self.runtime_failed or source.failure or source.stop_requested.is_set():
+            return 0
+        deadline = time.monotonic() + self.o.tail_seconds
+        log(f"stopping: finishing in-flight units over live audio (up to {self.o.tail_seconds} s)")
+        self.recognizer.request_finalize()
+        tail = 0
+        while not self.runtime_failed and tail < tail_frames and not source.stop_requested.is_set():
+            if time.monotonic() >= deadline:
+                # Report unfinished recognition even when elapsed wall time exceeded
+                # the limit before the corresponding number of samples arrived.
+                self.check_recognition_tail(tail, tail_frames, timed_out=True)
+                break
+            chunk = source.next_live(until_stop=False)
+            if chunk is None:
+                break
+            if len(chunk):
+                self.step(chunk, len(chunk))
+            else:
+                self.idle_step(0)
+            tail += len(chunk)
+            if tail >= CANONICAL and self.idle:
+                break
+        return tail
 
     def run(self, source: Source) -> None:
         o = self.o
@@ -1563,19 +1682,7 @@ class Driver:
                     self.idle_step(0)
                 if self.runtime_failed:
                     break
-            log(f"stopping: finishing in-flight units over live audio (up to {o.tail_seconds} s)")
-            self.recognizer.request_finalize()
-            while not self.runtime_failed and source.failure is None and tail < tail_frames:
-                chunk = source.next_live(until_stop=False)
-                if chunk is None:
-                    break
-                if len(chunk):
-                    self.step(chunk, len(chunk))
-                else:
-                    self.idle_step(0)
-                tail += len(chunk)
-                if tail >= CANONICAL and self.idle:
-                    break
+            tail = self.finish_live(source, tail_frames)
         else:
             realtime_file = not self.virtual and source.total_frames is not None and o.pace == "realtime"
             wall_start = native.now_ns()
@@ -1614,12 +1721,14 @@ class Driver:
         except AdapterError:
             self.fail_background()
         self.send(P.Stop())
-        for adapter in (self.synthesizer, self.translator, self.recognizer, self.separator, self.lid):
-            if hasattr(adapter, "shutdown"):
-                adapter.shutdown()
+        # Worker shutdown may wait several seconds per process. Release the tap
+        # and restore any ducked apps before waiting on inference.
         if self.live is not None:
             self.live.settle_gains(self.gain_target, self.pipeline.config.health.ramp_ms + 50)
             self.live.stop()
+        for adapter in (self.synthesizer, self.translator, self.recognizer, self.separator, self.lid):
+            if hasattr(adapter, "shutdown"):
+                adapter.shutdown()
         self.write_rendered()
         self.trace.close()
         if self.voice_memory is not None:

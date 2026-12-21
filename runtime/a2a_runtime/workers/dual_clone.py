@@ -32,9 +32,15 @@ class DualCloneVoiceSynthesizer:
 
     def __init__(self, argv: list[str], conditioning: str = "icl", target_language=None, ready_timeout: float = 600,
                  stop_event: threading.Event | None = None) -> None:
-        self._workers = [CloneVoiceSynthesizer(argv, conditioning=conditioning, target_language=target_language,
-                                               ready_timeout=ready_timeout, stop_event=stop_event)
-                         for _ in range(self.lanes)]
+        self._workers = []
+        try:
+            for _ in range(self.lanes):
+                self._workers.append(CloneVoiceSynthesizer(
+                    argv, conditioning=conditioning, target_language=target_language,
+                    ready_timeout=ready_timeout, stop_event=stop_event))
+        except BaseException:
+            self.shutdown()
+            raise
 
     @staticmethod
     def admit(free_bytes: int | None, per_worker: int = DEFAULT_WORKER_BYTES) -> str | None:
@@ -99,6 +105,10 @@ class DualCloneVoiceSynthesizer:
         # worker that produced it; both workers were conditioned identically in prepare().
         return self._workers[lane].synthesize(unit, text, voice, target_seconds, allow_fill=allow_fill,
                                               delivery=delivery)
+
+    def release(self, voice: PreparedVoice) -> None:
+        for worker in self._workers:
+            worker.release(voice)
 
     def take_stats(self, unit: int):
         for worker in self._workers:

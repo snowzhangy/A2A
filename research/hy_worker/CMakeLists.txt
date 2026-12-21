@@ -16,13 +16,17 @@ target_include_directories(hy-worker PRIVATE
 target_link_directories(hy-worker PRIVATE
   "${LLAMA_ROOT}/build/bin"
   "${LLAMA_ROOT}/build/bin/Release"
+  "${LLAMA_ROOT}/build/src"
+  "${LLAMA_ROOT}/build/common"
+  "${LLAMA_ROOT}/build/ggml/src"
+  "${LLAMA_ROOT}/build/tools/mtmd"
   "${LLAMA_ROOT}/build/src/Release"
   "${LLAMA_ROOT}/build/common/Release"
   "${LLAMA_ROOT}/build/ggml/src/Release"
   "${LLAMA_ROOT}/build/tools/mtmd/Release")
 target_link_libraries(hy-worker PRIVATE llama mtmd ggml ggml-base)
 if(MSVC)
-  target_compile_options(hy-worker PRIVATE /W4 /EHsc)
+  target_compile_options(hy-worker PRIVATE /W4 /EHsc /utf-8)
 else()
   target_compile_options(hy-worker PRIVATE -O2 -Wall)
   set_target_properties(hy-worker PROPERTIES BUILD_RPATH "${LLAMA_ROOT}/build/bin")

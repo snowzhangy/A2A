@@ -48,13 +48,12 @@ def derived_translation(model_id: str, quantization: str | None = None, doc: dic
 
 
 def derived_translations(model_id: str):
-    """(bfloat16 conversion, stored-int8 conversion or None). The int8 one is an optional
-    load-time shortcut, so it is only offered next to the bfloat16 one."""
+    """Find each verified conversion independently. CPU-only installs can keep just int8."""
     from ..models import derive
 
     doc = derive._manifest()
-    primary = derived_translation(model_id, None, doc)
-    return primary, derived_translation(model_id, "int8_bfloat16", doc) if primary is not None else None
+    return (derived_translation(model_id, "bfloat16", doc),
+            derived_translation(model_id, "int8_bfloat16", doc))
 
 
 class _Worker:
@@ -120,6 +119,7 @@ class _Worker:
         elif event.get("ev") == "ready":
             self.device = event.get("device")
             self.note = event.get("note")
+            self.decode_seconds = event.get("decode_seconds", 0.0)
             self._ready.set()
         elif event.get("ev") == "error" and event.get("id") is None:
             self._exit(event.get("message", "worker failed"))
@@ -173,7 +173,15 @@ class WhisperRecognizer(_Worker):
                          stop_event=stop_event)
         # Re-decode the growing utterance twice a second on a GPU; LocalAgreement-2 commits a
         # key once two consecutive hypotheses agree on it, so cadence sets commit latency.
-        self.partial_samples = 8_000 if (self.device or "").startswith(("cuda", "gufo")) else self.PARTIAL_SAMPLES
+        self.partial_samples = self.PARTIAL_SAMPLES
+        if (self.device or "").startswith(("cuda", "gufo")):
+            self.partial_samples = 8_000
+        elif self.device == "cpu":
+            # A partial cannot be preempted. On slower CPUs even a second of input
+            # takes several seconds to decode, blocking the final of a short turn.
+            # Keep VAD finals immediate and continue sampling longer utterances.
+            interval = min(4.0, max(1.0, self.decode_seconds))
+            self.partial_samples = round(interval * 16_000)
 
     @property
     def pending(self):
@@ -280,6 +288,9 @@ class WhisperRecognizer(_Worker):
                 self._exit("recognition worker returned an unexpected response")
                 return
             self._active = None
+            if job.get("discard"):
+                self._dispatch()
+                return
             if event.get("ev") == "error":
                 self._exit("recognition worker failed: " + str(event.get("message", "error")))
                 return
@@ -314,10 +325,12 @@ class WhisperRecognizer(_Worker):
             return self._reference_spans.pop(utterance, None)
 
     def reset(self):
-        # The driver tears down on a discontinuity; stale replies cannot be used in a new epoch.
+        # A render-device change keeps this worker alive. Leave its one in-flight
+        # request in place until it replies, without admitting it to the new epoch.
         with self._lock:
             if self._active:
-                self._exit("recognizer reset while inference was active")
+                self._active["discard"] = True
+            self._utterance += 1
             self._chunks.clear()
             self._finals.clear()
             self._partial = None

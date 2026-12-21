@@ -11,14 +11,31 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import struct
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable
 
 MAX_HEADER = 1 << 20
 MAX_PAYLOAD = 64 << 20
+
+
+def wait_for_ready(ready: threading.Event, stop_event, timeout: float, name: str) -> None:
+    """Wait for an auxiliary worker while the desktop can still cancel startup."""
+    from ..models.base import AdapterError
+
+    deadline = time.monotonic() + timeout
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise AdapterError(f"{name} startup canceled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AdapterError(f"{name} did not become ready")
+        if ready.wait(min(0.1, remaining)):
+            return
 
 
 def encode(header: dict, payload: bytes = b"") -> bytes:
@@ -119,6 +136,45 @@ class WorkerProcess:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+
+
+class WorkerRequests:
+    """Bound queued work and discard canceled jobs before they claim the GPU."""
+
+    def __init__(self, limit: int = 32):
+        self._pending: queue.Queue = queue.Queue(maxsize=limit)
+        self._lock = threading.Lock()
+        self._live: set[int] = set()
+        self._canceled: set[int] = set()
+
+    def put(self, frame) -> None:
+        request, _ = frame
+        job = request.get("id")
+        with self._lock:
+            if request.get("op") == "cancel":
+                if job in self._live:
+                    self._canceled.add(job)
+                return
+            self._pending.put_nowait(frame)
+            if job is not None:
+                self._live.add(job)
+
+    def get(self):
+        while True:
+            frame = self._pending.get()
+            job = frame[0].get("id")
+            if not self.canceled(job):
+                return frame
+            self.finish(job)
+
+    def canceled(self, job) -> bool:
+        with self._lock:
+            return job in self._canceled
+
+    def finish(self, job) -> None:
+        with self._lock:
+            self._live.discard(job)
+            self._canceled.discard(job)
 
 
 class WorkerChannel:

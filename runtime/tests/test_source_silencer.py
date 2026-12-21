@@ -184,3 +184,57 @@ def test_global_mix_does_not_duck_system_sounds(recovery):
                                 journal=journal)
     assert silencer.refresh() == 0
     assert state["writes"] == [] and entries(journal) == []
+
+
+def test_launcher_handoff_never_ducks_a_reused_child_pid(recovery, monkeypatch):
+    state, journal = recovery
+    state["starts"].update({11: 110, 12: 120})
+    state["alive"].update({11: True, 12: True})
+    monkeypatch.setattr(w, "processes", lambda: [w.Process(10, 1, "player.exe"),
+                                                 w.Process(11, 10, "player.exe"),
+                                                 w.Process(12, 10, "player.exe")])
+    monkeypatch.setattr(w, "process_tree", lambda root, procs=None: {10, 11, 12} if root == 10 else {root})
+    silencer = w.SourceSilencer(w.resolve(pid=10), journal=journal)
+    state["alive"][10] = False
+    del state["starts"][10]
+    state["starts"][11] = 210
+    state["sessions"] = [session(pid=11, session_id="unrelated"), session(pid=12, session_id="playing")]
+    assert silencer.refresh() == 1
+    assert state["writes"] == [("playing", silencer.level)]
+
+
+def test_stop_during_slow_session_enumeration_prevents_a_late_duck(recovery, monkeypatch):
+    state, journal = recovery
+    silencer = w.SourceSilencer(source(), journal=journal)
+    enumerating, resume = threading.Event(), threading.Event()
+
+    def paused():
+        enumerating.set()
+        resume.wait(timeout=3)
+        return state["sessions"]
+
+    monkeypatch.setattr(silencer, "_sessions", paused)
+    watcher = threading.Thread(target=silencer.refresh)
+    watcher.start()
+    try:
+        assert enumerating.wait(2)
+        silencer.restore()
+    finally:
+        resume.set()
+        watcher.join(2)
+    assert not watcher.is_alive()
+    assert state["writes"] == [] and entries(journal) == []
+
+
+def test_reassigned_session_cannot_be_ducked_again_or_restored(recovery):
+    state, journal = recovery
+    silencer = w.SourceSilencer(source(), journal=journal)
+    assert silencer.refresh() == 1
+    state["writes"].clear()
+    state["starts"][10] = 211
+    silencer.refresh()
+    state["sessions"] = [session(pid=11, volume=silencer.level)]
+    state["starts"][11] = 100  # same creation timestamp is insufficient without the PID
+    state["alive"][11] = True
+    assert silencer.restore() == 0
+    assert not state["writes"] and len(entries(journal)) == 1

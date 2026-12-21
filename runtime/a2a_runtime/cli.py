@@ -110,6 +110,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     a("--device", default="auto")
     a("--asr-device"), a("--mt-device"), a("--tts-device")
     a("--tap-bundle"), a("--tap-pid", type=int), a("--tap-exe"), a("--tap-global", action="store_true")
+    a("--tap-start-100ns", type=int, help="require this Windows process creation time for --tap-pid")
     a("--output-device"), a("--duck-db", type=float, default=-60.0)
     a("--seconds", type=float)
     a("--source-out"), a("--translated-out"), a("--rendered-out")
@@ -178,6 +179,8 @@ def validate(o: argparse.Namespace) -> None:
         fail("--tap-bundle uses macOS process taps: run apple/ a2a-pipeline on macOS, or --tap-exe/--tap-pid on Windows")
     if sum(bool(x) for x in (o.tap_exe, o.tap_pid is not None, o.tap_global)) > 1:
         fail("choose one of --tap-global, --tap-exe or --tap-pid")
+    if o.tap_start_100ns is not None and (not o.tap_pid or o.tap_start_100ns <= 0):
+        fail("--tap-start-100ns needs --tap-pid and a positive creation time")
     o.is_tap = o.tap_exe is not None or o.tap_pid is not None or o.tap_global
     if o.stdin or o.is_tap:
         o.clock = o.clock or "host"
@@ -517,14 +520,15 @@ def make_separator(o, stop_event=None):
     if not python.is_file():
         fail("background separation needs `uv sync --project runtime/separator --locked`")
     log("starting the RNNoise separator (experimental; soundtrack quality is unqualified)")
-    return RNNoiseSeparator([str(python), str(REPO_ROOT / "runtime" / "a2a_runtime" / "workers" / "separator_worker.py")])
+    worker = REPO_ROOT / "runtime" / "a2a_runtime" / "workers" / "separator_worker.py"
+    return RNNoiseSeparator([str(python), str(worker)], stop_event=stop_event)
 
 
 def make_lid(o, stop_event=None):
     from .workers.lid import WhisperLanguageIdentifier
 
     log(f"starting language identification ({o.lid_model}, different backend from the Mac ECAPA adapter)")
-    return WhisperLanguageIdentifier(o.direction.target, model=o.lid_model, device=o.asr_device)
+    return WhisperLanguageIdentifier(o.direction.target, model=o.lid_model, device=o.asr_device, stop_event=stop_event)
 
 
 def open_tap(o, stop_event=None):
@@ -536,6 +540,8 @@ def open_tap(o, stop_event=None):
     while True:
         if stop_event is not None and stop_event.is_set():
             return None
+        if o.tap_start_100ns is not None and win.process_start_100ns(o.tap_pid) != o.tap_start_100ns:
+            fail("selected app changed; refresh the source list and choose the app again")
         try:
             source = win.system_audio() if o.tap_global else win.resolve(pid=o.tap_pid, exe=o.tap_exe)
             break
@@ -554,6 +560,7 @@ def open_tap(o, stop_event=None):
     delay_ms = max(30.0, float(o.presentation_delay_ms))
     tap = LiveTap(source, render=not o.captions_only, silence=not o.captions_only, duck_db=o.duck_db,
                   output_device=o.output_device, parent_pid=o.parent_pid,
+                  source_start_100ns=o.tap_start_100ns,
                   rendered_ring_seconds=4 if o.rendered_out else 0, original_delay_ms=delay_ms,
                   max_delay_ms=delay_ms + 1_000 if o.presentation_delay_ms > 0 else 200)
     return tap
@@ -582,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
         separator = make_separator(o, stop)
         if separator is not None:
             adapters.append(separator)
+        if stop.is_set():
+            return 0
         restores_voice = (o.passthrough and o.asr == "audio" and o.background and o.tts == "clone"
                           and o.presentation_delay_ms >= 4_000)
         lid = make_lid(o, stop) if restores_voice else None
@@ -641,6 +650,8 @@ def entry() -> None:
     try:
         code = main()
     except SystemExit as exit_:
+        if isinstance(exit_.code, str):
+            print(exit_.code, file=sys.stderr, flush=True)
         code = exit_.code if isinstance(exit_.code, int) else (0 if exit_.code is None else 2)
     try:
         sys.stdout.flush()

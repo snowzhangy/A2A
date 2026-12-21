@@ -11,13 +11,14 @@ from ..core.direction import TranslationLanguage
 from ..media.resampler import StreamingResampler
 from ..models.base import AdapterError
 from .model_paths import installed_model
-from .protocol import WorkerProcess
+from .protocol import WorkerProcess, wait_for_ready
 
 
 class WhisperLanguageIdentifier:
     name = "whisper-lid"
 
-    def __init__(self, target_language: TranslationLanguage, model="faster-whisper-large-v3", device="auto") -> None:
+    def __init__(self, target_language: TranslationLanguage, model="faster-whisper-large-v3", device="auto",
+                 stop_event=None) -> None:
         import sys
 
         self.target = "en" if target_language is TranslationLanguage.ENGLISH else "zh"
@@ -31,12 +32,13 @@ class WhisperLanguageIdentifier:
         argv = [sys.executable, "-m", "a2a_runtime.workers.speech_worker", "asr",
                 "--path", str(path), "--device", device, "--source", "zh", "--target", "en"]
         self._worker = WorkerProcess(argv, self._on_event, self._on_exit)
-        if not self._ready.wait(600):
+        try:
+            wait_for_ready(self._ready, stop_event, 600, "language identifier")
+            if self._failure:
+                raise AdapterError(self._failure)
+        except AdapterError:
             self.shutdown()
-            raise AdapterError("language identifier did not become ready")
-        if self._failure:
-            self.shutdown()
-            raise AdapterError(self._failure)
+            raise
 
     @property
     def failure(self):

@@ -7,8 +7,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
-from .protocol import WorkerChannel
+from .protocol import WorkerChannel, WorkerRequests
+
+
+# Whisper pads every request to 30 s, so a short turn costs as much as a long one. Above this,
+# back-to-back short turns queue faster than they decode; the desktop warns for the session.
+SLOW_DECODE_SECONDS = 2.0
 
 
 def cuda_free_bytes() -> int | None:
@@ -112,10 +118,16 @@ def free_after_reserve(free_bytes: int | None, reserve_bytes: int) -> int | None
     return None if free_bytes is None else max(0, free_bytes - reserve_bytes)
 
 
-def mt_ct2_compute(free_bytes: int | None, model_bytes: int, bf16: bool = True) -> tuple[str, str | None]:
+def mt_ct2_compute(free_bytes: int | None, model_bytes: int, bf16: bool = True, *,
+                   int8_only: bool = False) -> tuple[str, str | None]:
     """bfloat16 when the converted weights fit with headroom, int8 weights otherwise; the
     int8 path is slower on a GPU but halves memory (measured on an RTX 4090)."""
     full = "bfloat16" if bf16 else "float16"
+    if int8_only:
+        # model_bytes already measures quantized weights. Reserve the same headroom.
+        if free_bytes is None or free_bytes >= model_bytes + 1024**3:
+            return f"int8_{full}", None
+        return "cpu", "insufficient free GPU memory for translation; use --mt-device cuda to override"
     if free_bytes is None or free_bytes >= model_bytes + 1024**3:
         return full, None
     if free_bytes >= int(model_bytes * 0.55) + 1024**3:
@@ -123,11 +135,15 @@ def mt_ct2_compute(free_bytes: int | None, model_bytes: int, bf16: bool = True) 
     return "cpu", "insufficient free GPU memory for translation; use --mt-device cuda to override"
 
 
-def ct2_artifact(compute: str, derived: str, derived_int8: str | None) -> str:
+def ct2_artifact(compute: str, derived: str | None, derived_int8: str | None) -> str:
     """The conversion to load for `compute`: the stored-int8 one for an int8 compute type
     when it exists, so CTranslate2 does not quantize the bfloat16 weights at load (37 s
     against 9 s on the reference PC), else the bfloat16 one."""
-    return derived_int8 if derived_int8 and compute.startswith("int8") else derived
+    if derived_int8 and compute.startswith("int8"):
+        return derived_int8
+    if not derived:
+        raise ValueError("missing full precision conversion")
+    return derived
 
 
 def wait_for_load(channel) -> None:
@@ -154,7 +170,7 @@ def load_translator(args, tokenizer, gate=lambda: None, sized=lambda: None):
         ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
         return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
 
-    if args.derived and args.device in ("auto", "cuda", "cpu"):
+    if (args.derived or args.derived_int8) and args.device in ("auto", "cuda", "cpu"):
         import ctranslate2
 
         gate()
@@ -165,7 +181,8 @@ def load_translator(args, tokenizer, gate=lambda: None, sized=lambda: None):
         if device == "cuda":
             bf16 = ctranslate2.get_cuda_compute_capability(0)[0] >= 8 if hasattr(ctranslate2, "get_cuda_compute_capability") else True
             free = free_after_reserve(cuda_free_bytes(), args.reserve_mb * 1024**2) if args.device == "auto" else None
-            compute, note = mt_ct2_compute(free, (Path(args.derived) / "model.bin").stat().st_size, bf16)
+            model_bytes = (Path(args.derived or args.derived_int8) / "model.bin").stat().st_size
+            compute, note = mt_ct2_compute(free, model_bytes, bf16, int8_only=not args.derived)
             if compute == "cpu":
                 device, compute = "cpu", "int8"
         else:
@@ -189,7 +206,7 @@ def load_translator(args, tokenizer, gate=lambda: None, sized=lambda: None):
     import torch
     from transformers import AutoModelForCausalLM
 
-    note = None if args.derived else "PyTorch decoding (convert with a2a_runtime.models.derive for ~5x faster translation)"
+    note = None if args.derived or args.derived_int8 else "PyTorch decoding (convert with a2a_runtime.models.derive for ~5x faster translation)"
     gate()
     if args.device == "auto":
         if torch.cuda.is_available():
@@ -249,6 +266,7 @@ def main() -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"  # progress bars would split the host's status lines
     note = None
+    timing = {}
     try:
         if args.stage == "asr":
             from faster_whisper import WhisperModel
@@ -269,9 +287,13 @@ def main() -> None:
                                  cpu_threads=threads)
             prompt = ASR_PROMPTS.get(args.source)
             note = (note + "; " if note else "") + compute
+            started = time.monotonic()
             segments, _ = model.transcribe(np.zeros(16_000, dtype=np.float32), language=args.source, beam_size=1,
                                            condition_on_previous_text=False, vad_filter=False)
             list(segments)
+            timing["decode_seconds"] = time.monotonic() - started
+            if device == "cpu" and timing["decode_seconds"] > SLOW_DECODE_SECONDS:
+                note += f"; slow recognition, {timing['decode_seconds']:.1f} s per decode"
         else:
             # The tokenizer always comes from the verified source checkpoint's tokenizer.json.
             # AutoTokenizer resolves Qwen2Tokenizer through modules that import torch, which
@@ -283,34 +305,29 @@ def main() -> None:
             gate = (lambda: wait_for_load(channel)) if args.wait_load else (lambda: None)
             sized = (lambda: channel.send({"ev": "sized"})) if args.wait_load else (lambda: None)
             translate, device, note = load_translator(args, tokenizer, gate, sized)
-            # A realistic warm-up allocates the cache and selects kernels before the first unit.
-            translate([{"role": "user", "content": "我们下周开会。"}])
-        channel.send({"ev": "ready", "device": device, "note": note})
+            # Warm up with a short translation in the selected direction. An
+            # unconstrained chat prompt can spend the entire 256-token budget.
+            sample = "We meet next week." if args.source == "English" else "我们下周开会。"
+            translate(translation_messages(args.source, args.target, sample))
+        channel.send({"ev": "ready", "device": device, "note": note, **timing})
         # A reader thread keeps the protocol responsive while a model call runs: requests queue
         # in order, and a cancel removes a queued translation before it starts.
         import queue
         import threading
 
-        requests: queue.Queue = queue.Queue()
-        canceled: set = set()
-        lock = threading.Lock()
+        requests = WorkerRequests()
 
         def read() -> None:
             while (frame := channel.receive()) is not None:
-                if frame[0].get("op") == "cancel":
-                    with lock:
-                        canceled.add(frame[0].get("id"))
-                else:
+                try:
                     requests.put(frame)
+                except queue.Full:
+                    channel.send({"ev": "error", "id": frame[0].get("id"), "message": "speech request queue full"})
             os._exit(0)  # the host closed stdin or died: never leave a model resident
 
         threading.Thread(target=read, daemon=True).start()
         while True:
             request, payload = requests.get()
-            with lock:
-                if request.get("id") in canceled:
-                    canceled.discard(request.get("id"))
-                    continue
             try:
                 if args.stage == "asr" and request.get("op") == "lid":
                     audio = np.frombuffer(payload, dtype="<f4")
@@ -347,6 +364,8 @@ def main() -> None:
                 # Do not include input text in error messages or default diagnostics.
                 message = f"{type(error).__name__}: {error}" if args.debug_errors else type(error).__name__
                 channel.send({"ev": "error", "id": request.get("id"), "message": message})
+            finally:
+                requests.finish(request.get("id"))
     except Exception as error:
         channel.send({"ev": "error", "message": f"{type(error).__name__}: {error}"})
         sys.exit(1)

@@ -28,7 +28,17 @@ def main() -> None:
         started += 1
         frame = capture.take_due()
         if frame is not None and float(frame.std()) > 1.0:
-            result.update(ok=True, shape=list(frame.shape), capture=capture.stats)
+            # The upper-left client area is the label's solid blue background,
+            # away from its white text. A nonempty frame alone misses RGB/BGR swaps.
+            patch = frame[frame.shape[0] // 4:frame.shape[0] // 3,
+                          frame.shape[1] // 4:frame.shape[1] // 3]
+            color = patch.mean(axis=(0, 1))
+            correct_color = all(abs(float(actual) - expected) <= 15
+                                for actual, expected in zip(color, (36, 99, 235)))
+            result.update(ok=correct_color, shape=list(frame.shape), capture=capture.stats,
+                          background_rgb=[round(float(value), 1) for value in color])
+            if not correct_color:
+                result["error"] = "synthetic background color changed during capture"
             finish()
         elif capture.error:
             result["error"] = capture.error

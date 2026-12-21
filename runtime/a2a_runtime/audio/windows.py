@@ -181,6 +181,9 @@ class Source:
     exe: str
     members: frozenset[int]
     global_mix: bool = False
+    # A launcher may exit while one of its original children keeps playing.
+    # Retain their creation times so unrelated processes cannot inherit the tap.
+    member_starts: tuple[tuple[int, int], ...] = ()
 
     @property
     def label(self) -> str:
@@ -191,6 +194,18 @@ class Source:
 
 class SourceError(RuntimeError):
     pass
+
+
+def _app_source(root: Process, procs: list[Process]) -> Source:
+    started = process_start_100ns(root.pid)
+    if started is None:
+        raise SourceError("cannot verify the selected process; choose an accessible app")
+    starts = {root.pid: started}
+    for pid in process_tree(root.pid, procs) - {root.pid}:
+        child = process_start_100ns(pid)
+        if child is not None and child >= started:
+            starts[pid] = child
+    return Source(root.pid, root.exe, frozenset(starts), member_starts=tuple(starts.items()))
 
 
 def resolve(pid: int | None = None, exe: str | None = None) -> Source:
@@ -206,7 +221,7 @@ def resolve(pid: int | None = None, exe: str | None = None) -> Source:
             raise SourceError(f"no process with pid {pid}")
         if pid in own:
             raise SourceError("refusing to tap this runtime's own process tree")
-        return Source(pid, p.exe, frozenset(process_tree(pid, procs)))
+        return _app_source(p, procs)
     if not exe:
         raise SourceError("pass a process ID or an executable name")
     want = exe.lower() if exe.lower().endswith(".exe") else exe.lower() + ".exe"
@@ -224,7 +239,7 @@ def resolve(pid: int | None = None, exe: str | None = None) -> Source:
             raise SourceError(f"{want} has {len(roots)} separate process trees "
                               f"(pids {', '.join(str(r.pid) for r in roots)}); pass --tap-pid")
     root = roots[0]
-    return Source(root.pid, root.exe, frozenset(process_tree(root.pid, procs)))
+    return _app_source(root, procs)
 
 
 def system_audio() -> Source:
@@ -398,6 +413,8 @@ def set_session_mute(session_id: str, mute: bool) -> int:
 
 
 def _same_process(entry: dict, pid: int) -> bool:
+    if entry.get("pid") != pid:
+        return False
     # The Windows system-sounds audio session has PID 0 and no process handle.
     # Its endpoint-specific session identifier is the only available identity.
     if pid == 0:
@@ -426,6 +443,9 @@ class SourceSilencer:
         self.journal = journal
         self._changed: dict[str, dict] = {}
         self.foreign_changes = 0
+        self._member_starts = dict(source.member_starts)
+        self._apply_lock = threading.Lock()
+        self._closed = False
 
     @property
     def capture_gain(self) -> float:
@@ -435,18 +455,39 @@ class SourceSilencer:
         if self.source.global_mix:
             own = process_tree(self.source.root) | {os.getppid()}
             return [s for s in audio_sessions() if s.pid != 0 and s.pid not in own]
-        members = set(self.source.members)
-        if is_alive(self.source.root):
-            members |= process_tree(self.source.root)
-        return [s for s in audio_sessions() if s.pid in members]
+        root = self.source.root
+        tree = process_tree(root) if is_alive(root) else set()
+        sessions = audio_sessions()
+        expected = self._member_starts.get(root)
+        if expected is not None and tree and process_start_100ns(root) != expected:
+            tree.clear()
+        selected = []
+        for s in sessions:
+            if s.pid not in self.source.members and s.pid not in tree:
+                continue
+            started = process_start_100ns(s.pid)
+            if expected is not None and (started is None or started < expected
+                                         or self._member_starts.get(s.pid, started) != started):
+                continue
+            selected.append(s)
+        return selected
 
     def refresh(self) -> int:
         """Duck new sessions and re-assert external changes without touching another session."""
+        sessions = self._sessions()
+        # Enumeration can outlive the watcher's bounded join. Once restore
+        # begins no delayed snapshot may change a volume or rewrite the journal.
+        with self._apply_lock:
+            return 0 if self._closed else self._apply(sessions)
+
+    def _apply(self, sessions: list[AudioSession]) -> int:
         new = []
-        for s in self._sessions():
+        for s in sessions:
             if not s.session_id:
                 continue  # an unidentifiable session is never changed by PID guesswork
             prior = self._changed.get(s.session_id)
+            if prior is not None and not _same_process(prior, s.pid):
+                continue
             if self.mode == "duck":
                 if prior is None:
                     new.append({"pid": s.pid, "exe": s.exe, "kind": "duck", "volume": s.volume,
@@ -485,6 +526,11 @@ class SourceSilencer:
         return changed
 
     def restore(self) -> int:
+        with self._apply_lock:
+            self._closed = True
+            return self._restore()
+
+    def _restore(self) -> int:
         if not self._changed:
             return 0
         restored = 0

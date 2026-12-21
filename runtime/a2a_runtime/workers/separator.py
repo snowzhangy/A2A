@@ -8,30 +8,26 @@ import threading
 import numpy as np
 
 from ..models.base import AdapterError
-from .protocol import WorkerProcess
+from .protocol import WorkerProcess, wait_for_ready
 
 
 class RNNoiseSeparator:
     name = "rnnoise"
-    latency_seconds = 0.01
+    latency_seconds = 0.02  # replaced by what the worker reports
 
-    def __init__(self, argv: list[str]) -> None:
+    def __init__(self, argv: list[str], stop_event=None) -> None:
         self._failure = None
         self._events: queue.Queue = queue.Queue(maxsize=256)
-        self._worker = WorkerProcess(argv, self._on_event, self._on_exit)
+        self._generation = 0
         self._ready = threading.Event()
-        self._worker_thread = threading.Thread(target=self._wait_ready, daemon=True)
-        self._worker_thread.start()
-        self._ready.wait(30)
-        if self._failure:
+        self._worker = WorkerProcess(argv, self._on_event, self._on_exit)
+        try:
+            wait_for_ready(self._ready, stop_event, 30, "separator worker")
+            if self._failure:
+                raise AdapterError(self._failure)
+        except AdapterError:
             self.shutdown()
-            raise AdapterError(self._failure)
-        if not self._ready.is_set():
-            self.shutdown()
-            raise AdapterError("separator worker did not become ready")
-
-    def _wait_ready(self):
-        self._ready.wait(30)
+            raise
 
     @property
     def failure(self):
@@ -44,30 +40,37 @@ class RNNoiseSeparator:
         pcm = np.asarray(samples, dtype="<f4")
         if len(pcm) % 480:
             raise AdapterError("separator needs whole 10 ms frames")
-        if not self._worker.send({"op": "separate", "id": 0}, pcm.tobytes()):
+        if not self._worker.send({"op": "separate", "id": self._generation}, pcm.tobytes()):
             raise AdapterError(self._failure or "separator input closed")
 
     def drain(self) -> list[tuple[np.ndarray, np.ndarray]]:
         out = []
         while True:
             try:
-                voice, bed = self._events.get_nowait()
+                generation, voice, bed = self._events.get_nowait()
             except queue.Empty:
                 return out
-            out.append((voice, bed))
+            if generation == self._generation:
+                out.append((voice, bed))
 
     def reset(self) -> None:
-        self._worker.send({"op": "reset"})
-        while not self._events.empty():
-            self._events.get_nowait()
+        # Replies to the old device may still be in the pipe after this call.
+        self._generation += 1
+        if not self._worker.send({"op": "reset"}):
+            raise AdapterError(self._failure or "separator input closed")
+        self.drain()
 
     def _on_event(self, event, payload):
         kind = event.get("ev")
         if kind == "ready":
+            self.latency_seconds = event.get("latency_samples", 960) / 48_000
             self._ready.set()
         elif kind == "separated":
             pcm = np.frombuffer(payload, dtype="<f4")
-            self._events.put((pcm[0::2].copy(), pcm[1::2].copy()))
+            try:
+                self._events.put_nowait((event["id"], pcm[0::2].copy(), pcm[1::2].copy()))
+            except queue.Full:
+                self._fail("separator output queue full")
         elif kind == "error":
             self._fail(str(event.get("message", "separator failed")))
 

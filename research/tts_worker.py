@@ -12,7 +12,8 @@ Requests:  prepare {voice, text, mode: icl|xvector, rate, language: english|chin
                       `target_s` is the seconds of source speech the text translates; with
                       `fill` the worker may also slow a take that runs short of it, so the line
                       ends with the actor instead of leaving their tail silent.
-Events:    ready {model, load_s, warmup_s}   prepared {voice, seconds}
+           release {voice}   (in job order, after any already queued lines)
+Events:    ready {model, load_s, warmup_s, releases_voices}   prepared {voice, seconds}
            chunk {id, rate}  payload = f32le mono PCM      done {id, canceled, audio_s, gen_s, first_s,
                                                                   budget_s, generated_s, lead_s,
                                                                   truncated, retries}
@@ -565,7 +566,8 @@ class Worker:
         self.research_text = research_text
         self.max_delivery_seconds = max_delivery_seconds
         self.voices: dict[str, Voice] = {}
-        self.jobs: queue.Queue = queue.Queue()
+        self.jobs: queue.Queue = queue.Queue(maxsize=32)
+        self.live: set[int] = set()
         self.canceled: set[int] = set()
         self.lock = threading.Lock()
 
@@ -582,9 +584,19 @@ class Worker:
                 op = header.get("op")
                 if op == "cancel":
                     with self.lock:
-                        self.canceled.add(int(header["id"]))
-                elif op in ("prepare", "synth"):
-                    self.jobs.put((header, payload))
+                        job = int(header["id"])
+                        if job in self.live:
+                            self.canceled.add(job)
+                elif op in ("prepare", "synth", "release"):
+                    try:
+                        with self.lock:
+                            self.jobs.put_nowait((header, payload))
+                            if op == "synth":
+                                self.live.add(int(header["id"]))
+                    except queue.Full:
+                        # Keep reading cancellation and EOF even during overload.
+                        key = "id" if op == "synth" else "voice"
+                        self.channel.send({"ev": "error", key: header[key], "message": "voice request queue full"})
                 elif op == "quit":
                     os._exit(0)
                 else:
@@ -603,6 +615,9 @@ class Worker:
             header, payload = self.jobs.get()
             if header["op"] == "prepare":
                 self.prepare(header, payload)
+            elif header["op"] == "release":
+                # The host's speaker is gone for good. In job order, so queued lines still speak.
+                self.voices.pop(str(header["voice"]), None)
             else:
                 self.synthesize(header, payload)
 
@@ -623,8 +638,9 @@ class Worker:
             voice = Voice(pcm, text, mode, str(header.get("language", "english")))
             started = time.perf_counter()
             self.backend.prepare(voice)
+            self.voices.pop(key, None)
             self.voices[key] = voice
-            while len(self.voices) > MAX_VOICES:
+            while len(self.voices) > MAX_VOICES:  # least recently used first (see synthesize)
                 self.voices.pop(next(iter(self.voices)))
             self.channel.send({"ev": "prepared", "voice": key, "seconds": seconds,
                                "prepare_s": time.perf_counter() - started, "mode": mode,
@@ -675,9 +691,15 @@ class Worker:
         first = None
         emitted = 0
         try:
-            pinned = self.voices.get(str(header["voice"]))
+            if self.is_canceled(job):
+                self.channel.send({"ev": "done", "id": job, "canceled": True, "audio_s": 0, "gen_s": 0})
+                return
+            key = str(header["voice"])
+            pinned = self.voices.pop(key, None)
             if pinned is None:
                 raise KeyError("voice not prepared")
+            # Most recently used last: a lead cast first must outlive passing characters.
+            self.voices[key] = pinned
             voice = pinned
             delivery, delivery_verdict, delivery_seconds = None, "absent", 0.0
             delivery_prep_s = 0.0
@@ -827,6 +849,7 @@ class Worker:
             self.channel.send({"ev": "error", "id": job, "message": self.message(error)})
         finally:
             with self.lock:
+                self.live.discard(job)
                 self.canceled.discard(job)
 
 
@@ -900,7 +923,7 @@ def main() -> None:
         sys.exit(1)
     channel.send({"ev": "ready", "model": getattr(backend, "name", "fake"), "load_s": loaded,
                   "warmup_s": time.perf_counter() - started - waited - loaded, "rate": RATE,
-                  "streaming": backend.streaming, "selected_model": args.model,
+                  "streaming": backend.streaming, "selected_model": args.model, "releases_voices": True,
                   "backend": "fake" if args.fake else args.backend, "device": getattr(backend, "device", None) or None})
     Worker(backend, channel, args.interval, args.research_text, args.max_delivery_seconds).run()
 

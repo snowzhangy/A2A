@@ -26,7 +26,8 @@ class LiveTap:
 
     def __init__(self, source, *, render: bool, silence: bool, duck_db: float, output_device: str | None,
                  parent_pid: int | None, translated_ring_seconds: float = 30.0, rendered_ring_seconds: float = 0.0,
-                 original_delay_ms: float = 30.0, max_delay_ms: float = 200.0) -> None:
+                 original_delay_ms: float = 30.0, max_delay_ms: float = 200.0,
+                 source_start_100ns: int | None = None) -> None:
         if sys.platform != "win32":
             raise SystemExit("a2a-pipeline (portable): live capture is implemented for Windows; on macOS use "
                              "apple/ a2a-pipeline --tap-bundle")
@@ -34,6 +35,8 @@ class LiveTap:
 
         self.win = win
         self.source = source
+        self._member_starts = dict(getattr(source, "member_starts", ()))
+        self.source_start_100ns = source_start_100ns if source_start_100ns is not None else self._member_starts.get(source.root)
         # The whole output mix: this runtime's own tree is excluded rather than one app captured.
         self.global_mix = bool(getattr(source, "global_mix", False))
         self.render = render
@@ -66,12 +69,28 @@ class LiveTap:
         self._last_captured_frames = 0
         self._deadline = float("inf")
 
+    def _source_changed(self) -> bool:
+        return (self.source_start_100ns is not None
+                and self.win.process_start_100ns(self.source.root) != self.source_start_100ns)
+
+    def _source_replaced(self) -> bool:
+        """Another process now has the source's PID. An exited root alone is not that: a
+        launcher can hand over to a child that keeps playing, which the member check decides."""
+        if self.source_start_100ns is None:
+            return False
+        started = self.win.process_start_100ns(self.source.root)
+        return started is not None and started != self.source_start_100ns
+
     def open(self) -> None:
         """Duck the source (journaled, with a guard for host crashes), then start the clients.
         Ducking first means the user never hears the original twice."""
+        if self._source_changed():
+            raise RuntimeError("selected app changed; refresh the source list and choose the app again")
         if self.silencer is not None:
             self.win.spawn_guard()
             self.silencer.refresh()
+        if self._source_changed():
+            raise RuntimeError("selected app changed; refresh the source list and choose the app again")
         gain = self.silencer.capture_gain if self.silencer is not None else 1.0
         self.session = self.win.WasapiSession(self.engine, self.source.root, exclude_tree=self.global_mix,
                                               render=self.render, capture_gain=gain,
@@ -88,15 +107,21 @@ class LiveTap:
         source, the controlling app, and the default output are checked every 250 ms."""
         win = self.win
         last_health = 0.0
-        while True:
+        while not self._watch_stop.is_set():
             started = time.perf_counter()
             try:
+                if self._source_replaced():
+                    self._source_alive = False
+                    return
                 if self.silencer is not None:
                     self.silencer.refresh()
                 if started - last_health >= 0.25:
                     last_health = started
                     # The whole mix has no source app that could exit.
-                    self._source_alive = self.global_mix or any(win.is_alive(pid) for pid in self.source.members)
+                    self._source_alive = self.global_mix or any(
+                        win.is_alive(pid) and (pid not in self._member_starts
+                                               or win.process_start_100ns(pid) == self._member_starts[pid])
+                        for pid in self.source.members)
                     self._parent_alive = not self.parent_pid or win.is_alive(self.parent_pid)
                     if self.initial_output is not None:
                         self._default_output = win.default_render_id()
@@ -153,6 +178,9 @@ class LiveTap:
         old = self.session
         self._final_stats = old.stats()
         old.stop()
+        self.session = None
+        if self._source_changed():
+            return "selected app changed; refresh the source list and choose the app again"
         try:
             self.session = self.win.WasapiSession(self.engine, self.source.root, exclude_tree=self.global_mix,
                                                   render=self.render,
@@ -189,17 +217,21 @@ class LiveTap:
             time.sleep(0.002)
 
     def stop(self) -> None:
-        if getattr(self, "_watcher", None) is not None:
-            # Join before restoring, so a refresh in progress cannot duck again afterwards.
-            self._watch_stop.set()
-            self._watcher.join(timeout=2.0)
-            self._watcher = None
-        if getattr(self, "session", None) is not None:
-            self._final_stats = self.session.stats()
-            self.session.stop()
-            self.session = None
-        if self.silencer is not None:
-            self.silencer.restore()
+        self._watch_stop.set()
+        try:
+            if self.session is not None:
+                try:
+                    self._final_stats = self.session.stats()
+                finally:
+                    self.session.stop()
+                    self.session = None
+        finally:
+            if self._watcher is not None:
+                # The watcher only touches volume and OS state. End capture first.
+                self._watcher.join(timeout=2.0)
+                self._watcher = None
+            if self.silencer is not None:
+                self.silencer.restore()
 
     def summary(self) -> dict:
         stats = getattr(self, "_final_stats", None) or (self.session.stats() if self.session else {})

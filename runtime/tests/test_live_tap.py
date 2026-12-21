@@ -140,6 +140,61 @@ def test_stop_joins_the_watcher_before_restoring(tap):
     assert fake.refreshes == count  # no duck after the restore
 
 
+def test_source_pid_reuse_refuses_capture_and_ducking(monkeypatch):
+    import a2a_runtime.audio
+    from a2a_runtime.audio import live
+
+    fake = FakeOS()
+    fake.process_start_100ns = lambda pid: 222
+    monkeypatch.setattr(a2a_runtime.audio, "windows", fake, raising=False)
+    t = live.LiveTap(SimpleNamespace(root=10, members={10}, exe="player.exe"), render=True, silence=True,
+                     duck_db=-60, output_device=None, parent_pid=99, source_start_100ns=111,
+                     translated_ring_seconds=1.0)
+    with pytest.raises(RuntimeError, match="selected app changed"):
+        t.open()
+    assert fake.refreshes == 0 and not fake.sessions_started
+    t.stop()
+
+
+def test_device_switch_never_reopens_on_a_reused_pid(tap):
+    t, fake = tap
+    fake.process_start_100ns = lambda pid: 222
+    t.source_start_100ns = 111
+    assert "selected app changed" in t._follow_default("{device-b}")
+    assert t.session is None and fake.sessions_started == ["{device-a}"]
+
+
+def test_stats_failure_during_shutdown_still_releases_capture_and_volume(tap):
+    t, _ = tap
+
+    def failed_stats():
+        raise OSError("device disconnected")
+
+    t.session.stats = failed_stats
+    with pytest.raises(OSError, match="disconnected"):
+        t.stop()
+    assert t.session is None and t.silencer.restored
+
+
+def test_user_stop_releases_the_tap_before_waiting_on_workers(tap, tmp_path):
+    from a2a_runtime.cli import parse
+    from a2a_runtime.driver import Driver, Source
+    from a2a_runtime.models.fixtures import DictionaryTranslator, NullRecognizer, ToneSynthesizer
+
+    t, _ = tap
+    recognizer = NullRecognizer()
+    shutdown = []
+    recognizer.shutdown = lambda: shutdown.append((t.session, t.silencer.restored))
+    recognizer.request_finalize = lambda: pytest.fail("Stop cannot start new recognition work")
+    options = parse(["--tap-pid", "10", "--asr-script", "unused", "--no-word-cuts",
+                     "--trace", str(tmp_path / "synthetic.jsonl")])
+    source = Source(options, live=t)
+    source.stop_requested.set()
+    driver = Driver(options, recognizer, DictionaryTranslator({}), ToneSynthesizer(), live=t)
+    driver.run(source)
+    assert shutdown == [(None, True)]
+
+
 def test_the_whole_mix_excludes_this_runtime_and_has_no_source_app_to_lose(monkeypatch):
     import a2a_runtime.audio
     from a2a_runtime.audio import live
@@ -158,5 +213,31 @@ def test_the_whole_mix_excludes_this_runtime_and_has_no_source_app_to_lose(monke
         t._last_capture -= 5  # a paused video leaves the mix without frames: not a fault
         assert not t.capture_stalled()
         assert t.summary()["global"] is True
+    finally:
+        t.stop()
+
+
+@pytest.mark.parametrize("replaced", [10, 11])
+def test_a_launcher_that_exits_leaves_the_session_with_its_playing_child(monkeypatch, replaced):
+    import a2a_runtime.audio
+    from a2a_runtime.audio import live
+
+    fake = FakeOS()
+    fake.alive[11] = True
+    started = {10: 111, 11: 112}
+    fake.process_start_100ns = started.get
+    monkeypatch.setattr(a2a_runtime.audio, "windows", fake, raising=False)
+    source = SimpleNamespace(root=10, members={10, 11}, exe="player.exe", member_starts=tuple(started.items()))
+    t = live.LiveTap(source, render=True, silence=True,
+                     duck_db=-60, output_device=None, parent_pid=99, source_start_100ns=111,
+                     translated_ring_seconds=1.0)
+    t.open()
+    try:
+        fake.alive[10] = False
+        del started[10]
+        assert poll(t, 0.7) == []
+        # Another program taking either the launcher or the last child's PID is a different source.
+        started[replaced] = 222
+        assert any("source app exited" in r for r in poll(t, 0.7))
     finally:
         t.stop()

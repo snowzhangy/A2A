@@ -59,6 +59,25 @@ def test_asr_final_is_queued_after_inflight_partial_and_preserves_source_time(fa
     assert not recognizer.pending
 
 
+@pytest.mark.parametrize("device,seconds,interval", [
+    ("cpu", 6.0, 64_000), ("cpu", 1.5, 24_000), ("cpu", 0.2, 16_000), ("cuda", 2.0, 8_000),
+])
+def test_slow_cpu_limits_partial_decodes_without_deferring_a_final(fake, monkeypatch, device, seconds, interval):
+    class TimedWorker(FakeWorker):
+        def __init__(self, argv, on_event, on_exit):
+            self.sent = []
+            on_event({"ev": "ready", "device": device, "decode_seconds": seconds}, b"")
+
+    monkeypatch.setattr(speech, "WorkerProcess", TimedWorker)
+    recognizer = speech.WhisperRecognizer("asr", TranslationLanguage.MANDARIN)
+    assert recognizer.partial_samples == interval
+    recognizer.on_vad_event(SpeechStart(0))
+    recognizer.accept(AudioFrame16k(SourceSpan(0, (interval - 1) * 3), np.zeros(interval - 1, np.float32)))
+    assert not recognizer._worker.sent
+    recognizer.on_vad_event(SpeechEnd((interval - 1) * 3))
+    assert [request["final"] for request, _ in recognizer._worker.sent] == [True]
+
+
 def test_asr_queue_overflow_drops_the_oldest_final_and_keeps_running(fake):
     # The first second's partial is in flight (the fake never replies), so six finals meet a
     # MAX_FINALS queue and the two oldest are dropped. A recognizer that falls behind loses
@@ -106,6 +125,23 @@ def test_short_utterance_finalizes_without_a_prior_partial(fake):
     job_id = recognizer._worker.sent[0][0]["id"]
     recognizer._worker.reply(ev="result", id=job_id, words=[{"text": "好", "start": 0, "end": .2}])
     assert recognizer.drain_hypotheses()[0].is_final
+
+
+def test_device_change_discards_inflight_asr_reply_and_dispatches_new_speech(fake):
+    recognizer = speech.WhisperRecognizer("asr", TranslationLanguage.MANDARIN)
+    recognizer.on_vad_event(SpeechStart(0))
+    recognizer.accept(AudioFrame16k(SourceSpan(0, 48_000), np.zeros(16_000, np.float32)))
+    old_id = recognizer._worker.sent[0][0]["id"]
+    recognizer.reset()
+    recognizer.on_vad_event(SpeechStart(48_000))
+    recognizer.accept(AudioFrame16k(SourceSpan(48_000, 60_000), np.zeros(4_000, np.float32)))
+    recognizer.on_vad_event(SpeechEnd(60_000))
+    recognizer._worker.reply(ev="result", id=old_id, words=[{"text": "old"}])
+    assert not recognizer.failure and not recognizer.drain_hypotheses()
+    job = recognizer._worker.sent[-1][0]
+    assert job["final"] and job["id"] != old_id
+    recognizer._worker.reply(ev="result", id=job["id"], words=[{"text": "new"}])
+    assert recognizer.drain_hypotheses()[0].tokens[0].text == "new"
 
 
 def test_gufo_final_keeps_vad_reference_interval_without_fabricating_word_timestamps(fake):
@@ -359,6 +395,23 @@ def test_int8_compute_loads_the_stored_int8_conversion():
     assert ct2_artifact("int8_bfloat16", "bf16", "int8") == "int8"
     assert ct2_artifact("int8", "bf16", "int8") == "int8"  # CPU
     assert ct2_artifact("int8_bfloat16", "bf16", None) == "bf16"  # quantized at load, as before
+
+
+def test_int8_is_usable_without_the_larger_conversion(monkeypatch):
+    from a2a_runtime.workers.speech_worker import ct2_artifact
+
+    def conversion(model_id, quantization, doc):
+        return "int8-dir" if quantization == "int8_bfloat16" else None
+
+    monkeypatch.setattr(speech, "derived_translation", conversion)
+    full, small = speech.derived_translations("m")
+    assert full is None and small == "int8-dir"
+    assert ct2_artifact("int8", full, small) == small
+    gb = 1024**3
+    assert mt_ct2_compute(None, 4 * gb, int8_only=True) == ("int8_bfloat16", None)
+    assert mt_ct2_compute(5 * gb, 4 * gb, False, int8_only=True) == ("int8_float16", None)
+    # The int8 weights already measure 4 GiB. They cannot be halved a second time.
+    assert mt_ct2_compute(5 * gb - 1, 4 * gb, int8_only=True)[0] == "cpu"
 
 
 def test_derived_conversions_are_found_by_stored_quantization():

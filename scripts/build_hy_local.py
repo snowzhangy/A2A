@@ -26,21 +26,21 @@ def run(args, cwd=None):
     subprocess.run([str(arg) for arg in args], cwd=cwd, check=True)
 
 
-def source_at_revision(fetch=True):
-    if not (SOURCE / ".git").is_dir():
+def source_at_revision(fetch=True, source=SOURCE):
+    if not (source / ".git").is_dir():
         if not fetch:
-            raise SystemExit(f"pinned Hy source is not installed at {SOURCE}")
+            raise SystemExit(f"pinned Hy source is not installed at {source}")
         WORK.mkdir(parents=True, exist_ok=True)
-        run(["git", "init", "-q", SOURCE])
-        run(["git", "-C", SOURCE, "remote", "add", "origin", REPO])
-    head = subprocess.run(["git", "-C", SOURCE, "rev-parse", "HEAD"],
+        run(["git", "init", "-q", source])
+        run(["git", "-C", source, "remote", "add", "origin", REPO])
+    head = subprocess.run(["git", "-C", source, "rev-parse", "HEAD"],
                           capture_output=True, text=True, encoding="utf-8", check=False).stdout.strip()
     if head != COMMIT:
         if not fetch:
             raise SystemExit(f"Hy source is {head or 'unknown'}, expected {COMMIT}")
-        run(["git", "-C", SOURCE, "fetch", "-q", "--depth", "1", "origin", COMMIT])
-        run(["git", "-C", SOURCE, "checkout", "-q", "--detach", "FETCH_HEAD"])
-    actual = subprocess.run(["git", "-C", SOURCE, "rev-parse", "HEAD"],
+        run(["git", "-C", source, "fetch", "-q", "--depth", "1", "origin", COMMIT])
+        run(["git", "-C", source, "checkout", "-q", "--detach", "FETCH_HEAD"])
+    actual = subprocess.run(["git", "-C", source, "rev-parse", "HEAD"],
                             capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
     if actual != COMMIT:
         raise SystemExit("Hy source revision verification failed")
@@ -50,32 +50,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", action="store_true", help="disable CUDA/Metal acceleration")
     parser.add_argument("--no-fetch", action="store_true", help="use an existing pinned source checkout only")
+    parser.add_argument("--source", type=Path, default=SOURCE, help="an existing Hy llama.cpp source checkout")
+    parser.add_argument("--reuse-build", action="store_true",
+                        help="link only A2A's worker against existing pinned libraries (including Vulkan); do not modify the source checkout")
     parser.add_argument("--check", action="store_true", help="check source revision and worker presence without building")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
     if shutil.which("git") is None or shutil.which("cmake") is None:
         raise SystemExit("Install git and CMake before building the Hy worker")
-    source_at_revision(fetch=not args.no_fetch)
+    source = args.source.resolve()
+    if source != SOURCE.resolve() and not (args.reuse_build or args.check):
+        parser.error("an external --source requires --reuse-build or --check")
+    # Reusing an external installation is read-only: never fetch, check out, or
+    # reconfigure its libraries as a side effect of linking our protocol worker.
+    source_at_revision(fetch=not (args.no_fetch or args.reuse_build or source != SOURCE.resolve()), source=source)
     if args.check:
         if not OUTPUT.is_file():
             raise SystemExit(f"Hy worker is not built: {OUTPUT}")
         print(OUTPUT)
         return
 
-    build = SOURCE / "build"
-    configure = ["cmake", "-S", SOURCE, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+    build = source / "build"
+    configure = ["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                  "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"]
     accelerated = not args.cpu
     if sys.platform == "darwin":
         configure.append(f"-DGGML_METAL={'ON' if accelerated else 'OFF'}")
     elif accelerated and shutil.which("nvcc"):
         configure.append("-DGGML_CUDA=ON")
-    run(configure)
-    run(["cmake", "--build", build, "--config", "Release", "-j", args.jobs, "--target", "llama-mtmd-cli"])
+    if not args.reuse_build:
+        run(configure)
+        run(["cmake", "--build", build, "--config", "Release", "-j", args.jobs, "--target", "llama-mtmd-cli"])
 
     worker_build = WORK / "worker-build"
     run(["cmake", "-S", ROOT / "research" / "hy_worker", "-B", worker_build,
-         "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_ROOT={SOURCE}"])
+         "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_ROOT={source}"])
     run(["cmake", "--build", worker_build, "--config", "Release", "-j", args.jobs, "--target", "hy-worker"])
     if sys.platform == "win32":
         # The worker sits beside its runtime DLLs; setup never requires PATH changes.

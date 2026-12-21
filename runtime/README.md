@@ -5,7 +5,8 @@ port of the policy core. The macOS app remains the supported development path in
 The portable CLI also supports WAV replay on macOS, but live Mac capture uses the Swift app.
 The Windows runtime is not yet a release-ready replacement: source-volume recovery and
 the full live pipeline have not been qualified on interactive devices.
-See [ADR-0007](../docs/adr/0007-portable-runtime-experiment.md) for the design and evidence.
+See [ADR-0007](../docs/adr/0007-portable-runtime-experiment.md) for the design and the
+[Windows release review](../docs/releases/windows-readiness.md) for current gaps and a data flow diagram.
 
 GitHub prereleases also provide a Windows 11 x64 archive with the source, desktop
 launcher and compiled native audio library. See the
@@ -30,22 +31,45 @@ python scripts/check.py
 runtime tests (including the golden traces shared with Swift), and the harness against the
 portable pipeline. It needs no devices, models, or network.
 
-The desktop preview automatically downloads the enabled models needed by the selected
-voice mode when you start a session. Downloads use many gigabytes, resume after interruption,
-and are verified against the manifest before capture starts. The CLI remains offline and
-requires models to be installed explicitly. You can also install them manually and build
-the local CTranslate2 conversion of the translation model:
+### Quick test without audio capture or models
+
+From a checkout with the native library built, run either command. Both use scripted
+recognition, dictionary translation and a virtual clock. The first also exercises tone
+synthesis and mixer playback in memory. Neither uses speakers or taps other apps.
 
 ```powershell
-uv run --project harness python scripts/fetch_models.py --models faster-whisper-large-v3,qwen3-4b-instruct-2507,omnivoice-0.6b-torch
-uv run --project runtime python -m a2a_runtime.models.derive qwen3-4b-instruct-2507-ct2
-uv run --project runtime python -m a2a_runtime.models.derive qwen3-4b-instruct-2507-ct2-int8
+uv run --project harness python -m a2a_harness.session_check
+uv run --project harness python -m a2a_harness.session_check --captions-only
 ```
 
-The second conversion is optional (4.0 GB, about a minute). When other applications leave too
-little GPU memory for bfloat16 translation, the worker runs int8. With this conversion it loads
-stored int8 weights in about 5 s. Without it, CTranslate2 quantizes the bfloat16 weights at every
-start: 31–37 s on an RTX 4090 PC, with identical translations on the test sentences.
+Expect four translated units, four completed phrases in voice mode, and zero playback
+in captions mode. The command cleans up its synthetic files and returns nonzero on failure.
+The timings exercise the pipeline with simulated model costs.
+
+### Install models
+
+In the desktop app, choose the translation, compute and voice settings, then **Set up models**.
+Review the model IDs and full download size before accepting. Downloads resume after
+interruption and are verified against the manifest. Setup ends with capture off.
+**Start translation** checks the local installation and never starts a model download.
+The CLI also requires explicit installation. For Whisper, Qwen 4B and a Windows voice
+or captions, use **Qwen (text translation)** with **Automatic** or **CPU** compute.
+Install the two models and build the smaller CTranslate2 conversion from them locally.
+The desktop setup button downloads missing source models. Conversion is a separate step.
+
+```powershell
+uv run --project harness python scripts/fetch_models.py --models faster-whisper-large-v3,qwen3-4b-instruct-2507
+uv run --project runtime python -m a2a_runtime.models.derive qwen3-4b-instruct-2507-ct2-int8
+uv run --project runtime python -m a2a_runtime.models.derive qwen3-4b-instruct-2507-ct2-int8 --check
+```
+
+The int8 conversion (4.0 GB) works on its own. Keep the original checkpoint for its tokenizer.
+For higher precision when GPU memory permits, also build the 8.3 GB bfloat16 conversion
+with `uv run --project runtime python -m a2a_runtime.models.derive qwen3-4b-instruct-2507-ct2`.
+With both installed, Automatic can select either at startup. Loading stored int8 took about
+5 s on an RTX 4090 PC. Quantizing from bfloat16 at startup took 31–37 s on that PC.
+For optional research cloning with OmniVoice, separately run
+`uv run --project harness python scripts/fetch_models.py --models omnivoice-0.6b-torch`.
 
 For the direct-audio Hy-SimulMT path, also fetch its research-only GGUF and build the native
 worker (CUDA on Windows, Metal on macOS):
@@ -54,6 +78,20 @@ worker (CUDA on Windows, Metal on macOS):
 uv run --project harness python scripts/fetch_models.py --models hy-simulmt-30b-a3b-q4km-gguf
 python scripts/build_hy_local.py
 ```
+
+An existing pinned Vulkan build can be reused on AMD Windows without changing that checkout
+or copying the model. For the existing installation on this development PC:
+
+```powershell
+python scripts/build_hy_local.py --source C:/AI/src/llama.cpp --reuse-build --no-fetch
+uv run --project runtime python -m a2a_runtime.models.hy_local --model C:/AI/models/Hy-SimulMT-30B-A3B-GGUF/Hy-SimulMT-30B-A3B-Q4_K_M.gguf
+```
+
+Registration verifies the model's full SHA-256 against the manifest and saves paths and file
+metadata in `.local/hy-local.json`. Changed files require registration again. The desktop
+selects **Hy-SimulMT (direct audio)** when this setup is valid; it streams audio to the same
+native worker protocol as the Mac and loads no separate recognition or text-translation model.
+For CLI sessions with an external model, pass `--hy-worker` and `--hy-model` explicitly.
 
 The conversion is offline. It re-verifies every source file's SHA-256 against the
 manifest, converts with the options the manifest pins, and stamps the output with the
@@ -66,20 +104,30 @@ existing conversion. To smoke-test the installed models, opt in with
 
 ## Desktop preview
 
-After setup, double-click `A2A-Windows.bat` in the repository root. The session matches
-the Mac app's:
+Double-click `A2A-Windows.bat` in the repository root.
 
-- **Audio source**: **System audio** (the default, as on the Mac) translates everything this
-  PC plays except A2A itself and ducks every other app while it runs. Choosing an
-  application session instead (press **Refresh** after starting playback) translates and
-  ducks only that app.
-- **Voice**: **Original voices** speaks each detected speaker in their own cloned voice
-  (OmniVoice, research-only). **System voice** casts an installed Windows voice per speaker
-  (no model). **Captions only** leaves the source at its normal volume.
+- **Audio source** starts empty. Select one application and its child processes or **System audio**
+  for everything this PC plays except A2A. Voice playback lowers the volume of the selected
+  source, including other apps in System audio mode. Refresh clears a missing or restarted app.
+- **Original voices** is the default, as on the Mac. It learns voices from the source and
+  requires speaker consent. **Learn a separate voice for each speaker** (experimental) is on:
+  each tracked speaker needs a separate match and about 3 s of clear speech before their
+  first line plays. Turn it off to use one voice for everyone. **System voice** uses installed
+  Windows voices and is the default when Hy is set up without a supported AMD GPU.
+  **Captions only** leaves source volume unchanged.
+- The window reopens with the last voice, translation, compute and playback choices, kept in
+  `.local/state/desktop.json`. The source, picture window and output device are chosen each time.
+- The desktop asks for confirmation before each **System audio** or **Original voices**
+  session. Declining leaves capture off. The answer stays local and is never logged.
+- **Hy-SimulMT (direct audio)** uses the verified local setup above. For cloning it needs
+  AMD GPU (Gufo) because the Windows OmniVoice adapter requires a transcript. Choose
+  **Qwen (text translation)** for Whisper plus OmniVoice. Combining Hy cloning, delayed
+  picture and background sound also loads Whisper for language identification.
 - **Prioritize complete phrases** is the Mac app's toggle (`--quality-first`): whole phrases,
   a 20 s debt and lag budget. Without it, sessions use the Mac app's adaptive prebuffer and
   8 s debt limit.
-- **Keep music and effects** enables the experimental RNNoise background bed.
+- **Keep music and effects** enables the experimental RNNoise background bed. It takes out most
+  of the original voice, so a faint trace can remain; turn it off to mute the source completely.
 - **Match picture to translated speech** captures a selected window with Windows Graphics Capture,
   keeps compressed frames only in memory, and presents them on the audio host clock 4–12 seconds late.
 
@@ -88,16 +136,24 @@ is running. **Stop** ends the session, restores every ducked app, and clears cap
 Desktop playback sends full validated translations to the voice worker, with a longer
 bounded speech budget; a long line can finish late or cause later lines to be skipped.
 
-For a first trial, start playback in the source app, select that application after pressing
-**Refresh**, and choose **System voice** or **Captions only**. System audio captures and
-ducks other applications too. If a source remains quiet after an interrupted run, run
+For a first trial, play a synthetic Mandarin clip, press **Refresh**, select the player,
+choose **Captions only**, press **Set up models**, then press **Start translation** when setup finishes.
+Check that the capture indicator names the selected scope and the input peak changes.
+If it stays at **Waiting for audio**, check the selected player and resume playback.
+For spoken English, stop, choose **System voice**, then start again. The phrase counter
+advances on actual mixer starts. If a source remains quiet after an interrupted run, run
 `uv run --project runtime a2a-wintap restore` and check its volume in Windows Volume mixer.
 Ambiguous or missing sessions remain in the recovery journal for manual inspection rather
 than being restored by guessing. Crash and device-change recovery still need qualification.
 
-When models are missing, the interface downloads them before starting the session; Stop
-cancels setup and starting again resumes it. Model conversion remains a manual, offline step.
-The GPU setting can be Automatic, NVIDIA GPU, or CPU; the CLI below also supports per-stage choices.
+**Stop** also cancels an active download. Use **Set up models** to resume.
+Model conversion remains a manual, offline step.
+The compute setting can be Automatic, AMD GPU (Gufo), NVIDIA GPU, or CPU. Automatic uses Gufo
+when the AMD GPU is supported, otherwise CUDA or the CPU. The CLI below also
+supports per-stage choices. For Qwen translation in AMD mode, **Use timed speech recognition
+on CPU** is enabled by default. It uses the installed faster-whisper large-v3 model for word
+timestamps while Gufo handles translation and cloning on the GPU. CPU recognition can add
+substantial lag; when one decode takes over 2 s, the status line says so for the whole session. Hy receives audio directly, so this recognition option is disabled for Hy.
 
 ## Live translation from the CLI
 
@@ -175,6 +231,12 @@ applications hold most of the GPU). The bounded tail lets in-flight recognition 
 finish after input ends. If recognition is still pending at the limit, the process reports
 failure.
 
+Whisper re-decodes partial speech every 0.5 s on CUDA. The CPU worker times a warm-up
+decode and uses that duration, bounded to 1–4 s, as its partial interval. A detected
+speech end always queues a final immediately. On a slow CPU this reduces duplicate work
+on short turns, but long turns may take longer to show their first partial. A partial
+already in progress can still delay a final.
+
 ## Shared multiplatform modules
 
 | Concern | Shared authority | Windows adapter |
@@ -225,7 +287,35 @@ Still not on Windows: `--mt context` and Qwen LiveTranslate (`--qwen-cloud`). RN
 AUSoundIsolation and Whisper LID is not the Mac's ECAPA model: their quality profiles are separate
 and unqualified. JPEG picture buffering is CPU-based, not the Mac's hardware HEVC path.
 
+On supported AMD systems, the desktop's **AMD GPU (Gufo)** option uses local Qwen3.8 27B
+translation and Qwen3-TTS 1.7B. Timed CPU recognition is the desktop default; unchecking it
+selects Qwen3-ASR 1.7B through Gufo instead. The Gufo recognizer supplies no word timestamps,
+so those units keep estimated timing. Both are text translation paths, not Hy direct-audio
+translation. Gufo cloning currently supports speaker-embedding conditioning
+with one worker, without turn-fill pacing or per-line delivery conditioning. Queued canceled
+Gufo jobs are skipped, and its queues are bounded. Speaker reference candidates wait up to
+3 seconds for asynchronous RNNoise output instead of being discarded before it arrives.
+The tracker also mirrors the Mac's stale-slot recovery without reusing speaker IDs.
+See the [Windows parity review](../reports/week2/windows-parity-review.md) for findings and validation.
+
 ## Measuring a run
+
+To check a completed desktop trace from a session expected to contain translated
+speech, pass its path from `.local/runs/windows-ui/`. Add `--captions-only` for captions.
+
+```powershell
+uv run --project harness python -m a2a_harness.session_check --trace .local/runs/windows-ui/SESSION.jsonl
+```
+
+This prints aggregate counts and median/p95 milliseconds for matched events. Translation
+includes queue time to a successful result. Voice wait measures target commit to synthesis
+request. Commit to play starts at source commit and includes any deliberate picture hold.
+These intervals overlap. This strict check expects every committed source unit to produce
+a target and, in voice mode, to finish playback in source commit order. It flags
+zero-duration, missing, duplicate or reordered units.
+Use fixtures with all speech intended for translation. Deliberate passthrough, discarded
+fillers and manual stops in the middle of a phrase can fail this check.
+Use an independently aligned fixture to measure acoustic onset and coverage.
 
 The live demo plays the synthetic Mandarin clip in mpv, translates it live, back-transcribes
 what was played, and checks every sentence (the counterpart of `scripts/live_demo.sh`):
@@ -240,6 +330,26 @@ over mpv's IPC pipe once the pipeline is live. `--output-device` sends both the 
 the translation to an endpoint nobody listens to, for an unattended run. On Windows the demo
 clip alternates the Huihui and Kangkang voices through WinRT, giving two distinct speakers.
 `python -m a2a_runtime.tools.transcribe --input x.wav` is the portable `a2a-transcribe`.
+
+### Check translation with Windows speech
+
+The installed-model suite tests Whisper plus Qwen and, when registered, streamed Hy
+with the desktop system-voice settings on a paced file. Both need a Windows English
+voice. The tests use a Mandarin Windows voice for the input. If missing, point `A2A_SYNTHETIC_ZH_WAV` at a
+short synthetic Mandarin WAV with clear pauses and all phrases intended for translation.
+For example, in PowerShell with a pre-generated synthetic fixture, run
+
+```powershell
+$env:A2A_SYNTHETIC_ZH_WAV = (Resolve-Path .local/fixtures/zh-demo/clip.wav).Path
+python scripts/check.py --models
+```
+
+Each test requires non-silent output and every committed unit to finish
+in order. Neither opens audio devices, evaluates translation accuracy or exercises the
+volume guard. Missing synthetic input skips both tests. Unregistered Hy skips only the Hy test.
+The [Windows release review](../docs/releases/windows-readiness.md#evidence-from-this-review)
+documents a CPU failure on a Ryzen AI Max+ 395. Even with int8 conversions, Whisper
+large-v3 fell behind the paced input and exceeded the 12 s allowance after the file ended.
 
 ## Measured on the reference Windows machine
 
@@ -321,10 +431,10 @@ app. Live capture on macOS uses the Swift `a2a-pipeline --tap-bundle` and the A2
 
 There is no Silero VAD adapter yet (the manifest does not pin a revision), and the desktop
 preview has no saved-voice controls (the CLI has `--voice-memory`). The voice clone and the
-RNNoise separator are research-only and unqualified for identity or soundtrack quality. Hy-SimulMT's
-19.7 GB model is not installed on the current reference machine, so its real Windows inference
-has not been measured; the native worker passes its no-model resampler self-test and all protocol
-tests use the shared fake worker. Translated playback ducks the source application's session
+RNNoise separator are research-only and unqualified for identity or soundtrack quality.
+The [Windows parity review](../reports/week2/windows-parity-review.md) records a synthetic
+Hy run on one AMD machine. Live quality and broader hardware support remain open.
+Translated playback ducks the source application's session
 volume (every other application's, with System audio). Its journal, guard, and device-change handling have been exercised but have not
 passed crash and device-change acceptance. Do not treat them as a verified safety guarantee.
 

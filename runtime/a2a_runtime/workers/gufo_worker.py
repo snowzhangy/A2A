@@ -23,7 +23,7 @@ import wave
 
 import numpy as np
 
-from .protocol import WorkerChannel
+from .protocol import WorkerChannel, WorkerRequests as GufoRequests
 
 
 def wav_bytes(payload: bytes, rate: int = 16000) -> bytes:
@@ -122,13 +122,16 @@ def main() -> None:
     parser.add_argument("--wait-load", action="store_true")
     args = parser.parse_args()
     channel = WorkerChannel()
-    pending: queue.Queue = queue.Queue()
+    pending = GufoRequests()
     stopped = threading.Event()
     server = None
 
     def read():
         while (frame := channel.receive()) is not None:
-            pending.put(frame)
+            try:
+                pending.put(frame)
+            except queue.Full:
+                channel.send({"ev": "error", "id": frame[0].get("id"), "message": "Gufo request queue full"})
         stopped.set()
         if server is not None:
             server.close()
@@ -169,6 +172,8 @@ def main() -> None:
                                   "complete": choice.get("finish_reason") != "length"})
             except Exception as error:
                 channel.send({"ev": "error", "id": request.get("id"), "message": type(error).__name__})
+            finally:
+                pending.finish(request.get("id"))
     except Exception as error:
         channel.send({"ev": "error", "message": type(error).__name__ + ": " + str(error)})
     finally:

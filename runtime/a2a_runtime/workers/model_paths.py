@@ -2,10 +2,9 @@
 
 from pathlib import Path
 
-import yaml
-
 from .. import REPO_ROOT
 from ..models.base import AdapterError
+from ..models.manifest import load_manifest
 
 
 class ModelNotInstalled(AdapterError):
@@ -13,7 +12,7 @@ class ModelNotInstalled(AdapterError):
 
 
 def installed_model(model_id: str, stage: str) -> Path:
-    doc = yaml.safe_load((REPO_ROOT / "models" / "manifest.yaml").read_text(encoding="utf-8"))
+    doc = load_manifest(REPO_ROOT)
     entry = next((e for e in doc["entries"] if e["id"] == model_id), None)
     if not entry or entry.get("stage") != stage or not entry.get("enabled") or entry.get("status") not in ("verified", "qualified"):
         raise AdapterError(f"model {model_id!r} is not an enabled, verified {stage} model")

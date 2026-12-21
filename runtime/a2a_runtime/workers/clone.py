@@ -55,31 +55,42 @@ class CloneWorkerInfo:
     warmup_seconds: float
     streams_audio: bool
     device: str | None = None
+    # The worker accepts `release`. An older or custom one would treat it as a protocol error.
+    releases_voices: bool = False
 
 
 class _Stream:
+    MAX_CHUNKS = 512
+
     def __init__(self, owner: CloneVoiceSynthesizer, job: int) -> None:
         self.owner = owner
         self.id = job
-        self.q: queue.Queue = queue.Queue(maxsize=512)
+        # A single terminal message always fits. The reader serves every stream
+        # and cannot wait for a consumer that may already have stopped.
+        self.q: queue.Queue = queue.Queue(maxsize=self.MAX_CHUNKS + 1)
         self.done = False
 
     def __iter__(self):
-        while True:
+        while not self.done:
             kind, value = self.q.get()
-            if kind == "chunk":
-                yield value
-            elif kind == "done":
+            if self.done or kind == "done":
                 self.done = True
                 return
-            else:
+            if kind == "error":
                 self.done = True
                 raise AdapterError(value)
+            yield value
 
     def cancel(self) -> None:
-        if not self.done and self.owner._streams.pop(self.id, None) is not None:
-            self.owner._worker.send({"op": "cancel", "id": self.id})
-        self.done = True
+        owner = self.owner
+        with owner._lock:
+            self.done = True
+            if owner._streams.pop(self.id, None) is None:
+                return
+            # A queued job can be canceled without receiving a done event.
+            owner._units.pop(self.id, None)
+            self.q.put_nowait(("done", None))
+        owner._worker.send({"op": "cancel", "id": self.id})
 
 
 class CloneVoiceSynthesizer:
@@ -185,6 +196,11 @@ class CloneVoiceSynthesizer:
         self._worker.send(request, payload)
         return stream
 
+    def release(self, voice: PreparedVoice) -> None:
+        """Free a voice whose speaker will not return. Jobs already sent still use it."""
+        if self.info is not None and self.info.releases_voices:
+            self._worker.send({"op": "release", "voice": self.key(voice.speaker_id, voice.profile_version)})
+
     def take_stats(self, unit: int) -> CloneSynthesisStats | None:
         """Pacing of a unit whose synthesis completed, once; None when canceled or unknown."""
         with self._lock:
@@ -197,22 +213,24 @@ class CloneVoiceSynthesizer:
         if kind == "ready":
             self.info = CloneWorkerInfo(event.get("model", ""), float(event.get("load_s", 0)),
                                         float(event.get("warmup_s", 0)), bool(event.get("streaming", True)),
-                                        event.get("device"))
+                                        event.get("device"), bool(event.get("releases_voices")))
             self._ready.set()
         elif kind == "prepared":
             slot = self._prepares.pop(str(event.get("voice")), None)
             if slot:
                 slot[0].set()
         elif kind == "chunk":
-            stream = self._streams.get(int(event["id"]))
-            if stream is None:
-                return  # canceled
             samples = np.frombuffer(payload, dtype="<f4").astype(np.float32)
-            try:
-                stream.q.put_nowait(("chunk", SynthesizedAudio(samples, PCMFormat(SAMPLE_RATE, 1))))
-            except queue.Full:
-                self._streams.pop(stream.id, None)
-                stream.q.put(("error", "synthesis consumer fell behind"))
+            with self._lock:
+                stream = self._streams.get(int(event["id"]))
+                if stream is None:
+                    return  # canceled
+                if stream.q.qsize() >= stream.MAX_CHUNKS:
+                    self._streams.pop(stream.id)
+                    self._units.pop(stream.id, None)
+                    stream.q.put_nowait(("error", "synthesis consumer fell behind"))
+                else:
+                    stream.q.put_nowait(("chunk", SynthesizedAudio(samples, PCMFormat(SAMPLE_RATE, 1))))
         elif kind == "done":
             job = int(event["id"])
             with self._lock:
@@ -229,17 +247,17 @@ class CloneVoiceSynthesizer:
                         retries=int(event.get("retries") or 0), delivery=str(event.get("delivery") or "absent"),
                         delivery_seconds=float(event.get("delivery_s") or 0),
                         delivery_prep_seconds=float(event.get("delivery_prep_s") or 0))
-            stream = self._streams.pop(job, None)
+                stream = self._streams.pop(job, None)
             if stream:
-                stream.q.put(("done", None))
+                stream.q.put_nowait(("done", None))
         elif kind == "error":
             message = str(event.get("message", "worker error"))
             if event.get("id") is not None:
                 with self._lock:
                     self._units.pop(int(event["id"]), None)
-                stream = self._streams.pop(int(event["id"]), None)
+                    stream = self._streams.pop(int(event["id"]), None)
                 if stream:
-                    stream.q.put(("error", message))
+                    stream.q.put_nowait(("error", message))
             elif event.get("voice") is not None:
                 slot = self._prepares.pop(str(event["voice"]), None)
                 if slot:
@@ -262,5 +280,5 @@ class CloneVoiceSynthesizer:
             slot[1] = message
             slot[0].set()
         for stream in streams:
-            stream.q.put(("error", message))
+            stream.q.put_nowait(("error", message))
         self._ready.set()

@@ -36,13 +36,26 @@ class TrackerConfig:
     max_segment_samples: int = 3 * CANONICAL_SAMPLE_RATE
     # A speaker's print follows their recent speech: older frames are down-weighted.
     cluster_frames: int = 600
+    # Brief, stale voices release a full slot; IDs are never reused (Mac parity).
+    stale_segments: int = 4
+    stale_samples: int = 30 * CANONICAL_SAMPLE_RATE
+
+
+@dataclass
+class _Cluster:
+    id: SpeakerID
+    print: Voiceprint
+    last_end: int
+    segments: int = 1
 
 
 class VoiceprintSpeakerTracker:
     def __init__(self, config: TrackerConfig | None = None) -> None:
         self.config = config or TrackerConfig()
         self._analyzer = VoiceprintAnalyzer()
-        self._speakers: list[tuple[SpeakerID, Voiceprint]] = []
+        self._speakers: list[_Cluster] = []
+        self._created = 0
+        self._recycled: list[SpeakerID] = []
         self._candidate: Voiceprint | None = None
         self._candidate_end = 0
         self._segment_start: int | None = None
@@ -52,8 +65,20 @@ class VoiceprintSpeakerTracker:
     def speaker_count(self) -> int:
         return len(self._speakers)
 
+    def take_recycled(self) -> list[SpeakerID]:
+        """Speakers whose slot went to a new voice since the last call. Their IDs never return."""
+        out, self._recycled = self._recycled, []
+        return out
+
+    def discard_segment(self) -> None:
+        """Keep identified speakers across a device change, but end any partial turn."""
+        self._analyzer = VoiceprintAnalyzer()
+        self._candidate = None
+        self._segment_start = None
+        self._segment = None
+
     def voiceprint(self, speaker: SpeakerID) -> Voiceprint | None:
-        return next((p for s, p in self._speakers if s == speaker), None)
+        return next((s.print for s in self._speakers if s.id == speaker), None)
 
     def pitch_hz(self, speaker: SpeakerID) -> float | None:
         p = self.voiceprint(speaker)
@@ -87,10 +112,11 @@ class VoiceprintSpeakerTracker:
         if vp.voiced_frames < cfg.min_voiced_frames:
             if vp.voiced_frames < cfg.min_continuation_frames or not self._speakers:
                 return []
-            known = min(self._speakers, key=lambda s: s[1].distance(vp))
-            if known[1].distance(vp) > cfg.new_speaker_distance:
+            known = min(self._speakers, key=lambda s: s.print.distance(vp))
+            if known.print.distance(vp) > cfg.new_speaker_distance:
                 return []
-            speaker = known[0]
+            speaker = known.id
+            self._heard(speaker, end)
         else:
             speaker = self._classify(vp, start, end)
             if speaker is None:
@@ -100,36 +126,54 @@ class VoiceprintSpeakerTracker:
     def _classify(self, vp: Voiceprint, start: int, end: int) -> SpeakerID | None:
         cfg = self.config
         if not self._speakers:
-            return self._add(vp)
+            return self._add(vp, end)
         if self._candidate is not None and start - self._candidate_end > cfg.candidate_samples:
             self._candidate = None
         nearest, distance = 0, float("inf")
-        for i, (_, p) in enumerate(self._speakers):
-            d = p.distance(vp)
+        for i, cluster in enumerate(self._speakers):
+            d = cluster.print.distance(vp)
             if d < distance:
                 nearest, distance = i, d
         frames = vp.voiced_frames
-        room = len(self._speakers) < cfg.max_speakers
+        room = len(self._speakers) < cfg.max_speakers or self._stale_slot(start) is not None
         if distance <= cfg.new_speaker_distance:
-            self._speakers[nearest][1].add(vp)
-            self._speakers[nearest][1].cap(cfg.cluster_frames)
+            self._speakers[nearest].print.add(vp)
+            self._speakers[nearest].print.cap(cfg.cluster_frames)
         elif room and distance > cfg.immediate_distance and frames >= cfg.min_immediate_frames:
             self._candidate = None
-            return self._add(vp)
+            return self._add(vp, end)
         elif frames >= cfg.min_new_speaker_frames:
             if room and self._candidate is not None and self._candidate.distance(vp) < distance:
                 c = self._candidate.copy()
                 c.add(vp)
-                if all(p.distance(c) > cfg.confirmed_distance for _, p in self._speakers):
+                if all(s.print.distance(c) > cfg.confirmed_distance for s in self._speakers):
                     self._candidate = None
-                    return self._add(c)
+                    return self._add(c, end)
             self._candidate = vp
             self._candidate_end = end
-        return self._speakers[nearest][0]
+        speaker = self._speakers[nearest].id
+        self._heard(speaker, end)
+        return speaker
 
-    def _add(self, vp: Voiceprint) -> SpeakerID:
-        sid = SpeakerID(f"S{len(self._speakers) + 1}")
+    def _heard(self, speaker: SpeakerID, end: int) -> None:
+        cluster = next(s for s in self._speakers if s.id == speaker)
+        cluster.segments += 1
+        cluster.last_end = max(cluster.last_end, end)
+
+    def _stale_slot(self, sample: int) -> int | None:
+        candidates = [i for i, s in enumerate(self._speakers)
+                      if s.segments < self.config.stale_segments
+                      and sample - s.last_end > self.config.stale_samples]
+        return min(candidates, key=lambda i: (self._speakers[i].segments, self._speakers[i].last_end), default=None)
+
+    def _add(self, vp: Voiceprint, end: int) -> SpeakerID:
+        if len(self._speakers) >= self.config.max_speakers:
+            slot = self._stale_slot(end)
+            if slot is not None:
+                self._recycled.append(self._speakers.pop(slot).id)
+        self._created += 1
+        sid = SpeakerID(f"S{self._created}")
         p = vp.copy()
         p.cap(self.config.cluster_frames)
-        self._speakers.append((sid, p))
+        self._speakers.append(_Cluster(sid, p, end))
         return sid

@@ -29,7 +29,7 @@ def test_driver_restores_actor_into_held_bed(tmp_path):
     driver = Driver(options, NullRecognizer(), DictionaryTranslator({}), ToneSynthesizer(),
                     separator=SimpleNamespace(latency_seconds=0.01))
     span = SourceSpan(0, 480)
-    driver.voice_history = np.ones(480, dtype=np.float32) * 0.3
+    driver.voice_history.append(np.ones(480, dtype=np.float32) * 0.3)
     driver.bed.push(np.zeros(480, dtype=np.float32))
     driver.execute([p.RestoreOriginalVoice(span)])
     restored = driver.bed.drain(4 * 48_000)
@@ -100,6 +100,75 @@ def test_whisper_path_feeds_separator_and_buffers_partial_frames(tmp_path):
         driver.trace.close()
 
 
+def test_gufo_reference_waits_for_the_separator_instead_of_losing_the_speaker(tmp_path):
+    from types import SimpleNamespace
+
+    from a2a_runtime.cli import parse
+    from a2a_runtime.core import pipeline as p
+    from a2a_runtime.core.types import SpeakerAssign, SpeakerID
+    from a2a_runtime.driver import Driver
+    from a2a_runtime.models.fixtures import DictionaryTranslator, NullRecognizer, ToneSynthesizer
+
+    options = parse(["--input", "unused.wav", "--clock", "host", "--asr", "whisper", "--asr-device", "gufo",
+                     "--tts", "clone", "--clone-fake", "--clone-mode", "xvector", "--background",
+                     "--speakers", "auto", "--trace", str(tmp_path / "trace.jsonl")])
+    output = []
+    separator = SimpleNamespace(latency_seconds=0, separate=lambda _: None,
+                                drain=lambda: [output.pop(0)] if output else [])
+    driver = Driver(options, NullRecognizer(), DictionaryTranslator({}), ToneSynthesizer(),
+                    separator=separator)
+    plans = []
+    driver.prepare_reference = plans.append
+    span = SourceSpan(0, 3 * 48_000)
+    speaker = SpeakerID("S1")
+    label = SpeakerAssign(speaker, span)
+    driver.history.append(np.full(span.count, 0.1, np.float32))
+    try:
+        driver.send(p.Arm())
+        driver.send(p.ArmSucceeded())
+        driver.send(p.Speaker(label))
+        driver.note_speaker(label)
+        driver.note_speaker(label)  # The same label cannot collect the reference twice.
+        assert len(driver.isolated_references) == 1 and not plans
+        assert not driver.stats.get("reference_rejected_not_voice")
+        # A later driver iteration receives the separator's asynchronous output.
+        driver.src_frames = span.end
+        output.append((driver.history_slice(span), np.zeros(span.count, np.float32)))
+        driver.step(np.zeros(480, np.float32), 480)
+        assert not driver.isolated_references
+        assert len(plans) == 1 and plans[0].speaker == speaker and plans[0].seconds == 3
+        assert len(driver.reference_audio[speaker][span]) == span.count
+    finally:
+        driver.trace.close()
+
+
+def test_isolated_reference_wait_is_bounded_and_expires(tmp_path):
+    from types import SimpleNamespace
+
+    from a2a_runtime.cli import parse
+    from a2a_runtime.core.types import ASRHypothesis, SpeakerID
+    from a2a_runtime.driver import Driver
+    from a2a_runtime.models.fixtures import DictionaryTranslator, NullRecognizer, ToneSynthesizer
+
+    options = parse(["--input", "unused.wav", "--clock", "host", "--asr", "audio", "--mt", "hy-local", "--tts", "clone",
+                     "--clone-fake", "--clone-mode", "xvector", "--background",
+                     "--trace", str(tmp_path / "trace.jsonl")])
+    driver = Driver(options, NullRecognizer(), DictionaryTranslator({}), ToneSynthesizer(),
+                    separator=SimpleNamespace(latency_seconds=0.01))
+    speaker = SpeakerID("S1")
+    try:
+        h = ASRHypothesis(1, (), True, 48_000)
+        for i in range(65):
+            driver.offer_reference(h, SourceSpan(i * 480, i * 480 + 48_000), speaker)
+        assert len(driver.isolated_references) == 64
+        driver.now += 3_000_000_000
+        driver.offer_isolated_references()
+        assert not driver.isolated_references
+        assert driver.stats["reference_rejected_not_voice"] == 65
+    finally:
+        driver.trace.close()
+
+
 @pytest.mark.skipif(not PYTHON.exists(), reason="separator worker environment not installed")
 def test_rnnoise_worker_streams_aligned_voice_and_bed():
     from a2a_runtime.workers.separator import RNNoiseSeparator
@@ -124,9 +193,54 @@ def test_rnnoise_worker_streams_aligned_voice_and_bed():
         assert np.max(np.abs(blocks[0][0])) == 0
         # The voice and residual must reconstruct the same delayed source frame.
         # Comparing against the current frame masks a one-frame subtraction error.
+        lag = round(separator.latency_seconds * 48_000)
+        delayed = np.concatenate([np.zeros(lag, dtype=np.float32), source])
         for index, (voice, bed) in enumerate(blocks):
-            expected = np.zeros(480, dtype=np.float32) if index == 0 else source[(index - 1) * 480:index * 480]
-            assert np.allclose(voice + bed, expected, atol=1e-6)
+            assert np.allclose(voice + bed, delayed[index * 480:(index + 1) * 480], atol=1e-6)
         separator.reset()
+    finally:
+        separator.shutdown()
+
+
+def synthetic_voice(seconds: float) -> np.ndarray:
+    """Harmonics of a gliding pitch under two moving formants, in syllables."""
+    t = np.arange(int(seconds * 48_000)) / 48_000
+    pitch = 130 + 25 * np.sin(2 * np.pi * 0.7 * t)
+    phase = 2 * np.pi * np.cumsum(pitch) / 48_000
+    first, second = 550 + 200 * np.sin(2 * np.pi * 1.9 * t), 1_500 + 500 * np.sin(2 * np.pi * 1.3 * t)
+    voice = np.zeros_like(t)
+    for k in range(1, 30):
+        f = k * pitch
+        voice += (np.exp(-((f - first) / 200) ** 2) + 0.5 * np.exp(-((f - second) / 250) ** 2) + 0.05) * np.sin(k * phase)
+    voice *= np.clip(np.sin(2 * np.pi * 3.5 * t) + 0.4, 0, 1)
+    return (0.1 * voice / np.sqrt(np.mean(voice ** 2))).astype(np.float32)
+
+
+@pytest.mark.skipif(not PYTHON.exists(), reason="separator worker environment not installed")
+def test_the_voice_is_subtracted_at_the_delay_the_model_really_has():
+    # A sum that reconstructs the source holds for any delay. Subtracting the voice at the
+    # wrong time leaves it in the bed, louder than it was, under the translated speech.
+    from a2a_runtime.workers.separator import RNNoiseSeparator
+
+    source = synthetic_voice(4)
+    separator = RNNoiseSeparator([str(PYTHON), str(WORKER)])
+    try:
+        for attempt in range(2):  # again after a device change resets the worker
+            blocks = []
+            for i in range(0, len(source), 960):
+                separator.separate(source[i:i + 960])
+                blocks += separator.drain()
+                time.sleep(0.001)
+            deadline = time.monotonic() + 10
+            while len(blocks) < len(source) // 480 and time.monotonic() < deadline:
+                blocks += separator.drain()
+                time.sleep(0.005)
+            assert separator.failure is None and len(blocks) == len(source) // 480
+            voice = np.concatenate([block[0] for block in blocks])
+            size = 2 * len(source)
+            match = np.fft.irfft(np.fft.rfft(voice, size) * np.conj(np.fft.rfft(source, size)), size)
+            measured = int(np.argmax(match[:4_800]))
+            assert measured == round(separator.latency_seconds * 48_000), f"attempt {attempt}"
+            separator.reset()
     finally:
         separator.shutdown()
