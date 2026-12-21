@@ -1,7 +1,7 @@
 """Package the experimental Windows desktop runtime and its compiled WASAPI library.
 
 Run on Windows from a clean checkout, after runtime/native/build.py and deterministic checks:
-    uv run --project harness python scripts/package_windows_release.py v0.2.0-alpha.2
+    uv run --project harness python scripts/package_windows_release.py v0.2.0-alpha.3
 
 Only tracked source files and the explicitly selected DLL enter the archive. Models, virtual
 environments, recordings, traces, saved voices and machine preferences are never enumerated.
@@ -66,7 +66,7 @@ def main() -> None:
         bundle.write(ROOT / "docs" / "releases" / "windows-development-build.md", f"{name}/INSTALL-WINDOWS.md")
         bundle.writestr(f"{name}/BUILD-INFO.json", json.dumps(metadata, indent=2) + "\n")
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (out / "SHA256SUMS-Windows.txt").write_text(f"{checksum}  {archive.name}\n", encoding="utf-8")
+    (out / "SHA256SUMS-Windows.txt").write_text(f"{checksum}  {archive.name}\n", encoding="utf-8", newline="\n")
     print(archive)
 
 

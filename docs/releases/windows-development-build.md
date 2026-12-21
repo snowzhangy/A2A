@@ -15,20 +15,23 @@ uv sync --project runtime/separator --locked
 
 The prebuilt DLL removes the need to compile the audio host. It requires the x64
 [Microsoft Visual C++ runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
-An NVIDIA GPU is recommended; the CPU path is much slower. Model downloads and the
-translation-model conversion remain explicit setup steps in
-[runtime/README.md](https://github.com/snowzhangy/A2A/blob/v0.2.0-alpha.2/runtime/README.md). No models are bundled or fetched by
-starting a translation session.
+A supported AMD GPU with a separately installed Gufo, or an NVIDIA GPU, is recommended; the CPU path is much slower. Model downloads and the
+translation-model conversion are separate setup steps. See `runtime/README.md` in
+the extracted folder. The archive excludes model weights.
 
-After setup, double-click `A2A-Windows.bat`. The Windows preview uses Whisper,
-CTranslate2 translation and OmniVoice rather than the Mac app's MLX model path.
-Use voice matching only with speakers who consented. System audio captures and ducks
-other apps too; start with one selected source app, System voice or Captions only.
+After setup, double-click `A2A-Windows.bat`. The window opens with **Original voices**, which
+downloads a research-only voice model. For a smaller first setup choose **System voice** or
+**Captions only**. Then press **Set up models** to review and approve any missing downloads. When setup finishes,
+select a playing app and press **Start translation**. **System audio** captures other apps
+too and lowers their volume during voice playback. Use voice matching only with consenting
+speakers. The capture indicator and **Stop** stay visible while scrolling.
 If a source remains quiet after an interrupted run, follow the recovery instructions
 in `runtime/README.md`.
 
-The release workflow builds the DLL and checks deterministic runtime/harness behavior
-on a Windows runner without downloading models. The desktop title is also checked
-without starting discovery or inference. Installed Windows voices/Chinese word data, real model
+Pull requests, pushes to main and manual builds check the DLL, runtime, replay harness
+and synthetic desktop controls on Windows. Manual builds package the archive.
+A pushed `v*` tag that matches `VERSION` packages it and publishes a prerelease with the notes in
+`docs/releases/<tag>.md`.
+Installed Windows voices/Chinese word data, real model
 inference, devices, capture permissions, crash recovery and A/V quality require
 interactive Windows 11 qualification. This preview does not claim Mac production parity.
