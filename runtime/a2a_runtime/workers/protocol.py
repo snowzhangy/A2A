@@ -79,6 +79,14 @@ def read_frame(stream) -> tuple[dict, bytes] | None:
     return json.loads(header), payload
 
 
+def worker_environment(argv: list[str]) -> dict | None:
+    """None to inherit. The launchers of older uv versions (0.11.7) export PYTHONHOME for their
+    own interpreter; a worker environment on another Python version then loads the wrong library."""
+    if os.path.normcase(argv[0]) == os.path.normcase(sys.executable) or "PYTHONHOME" not in os.environ:
+        return None
+    return {name: value for name, value in os.environ.items() if name.upper() != "PYTHONHOME"}
+
+
 class WorkerProcess:
     """Host side. `on_event(header, payload)` runs on the reader thread; `on_exit(message)`
     runs once when the worker exits or breaks protocol."""
@@ -87,7 +95,8 @@ class WorkerProcess:
                  on_exit: Callable[[str], None], env: dict | None = None, cwd: str | None = None) -> None:
         creation = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
-                                     env=env, cwd=cwd, creationflags=creation, bufsize=0)
+                                     env=worker_environment(argv) if env is None else env, cwd=cwd,
+                                     creationflags=creation, bufsize=0)
         self._lock = threading.Lock()
         self._closed = False
         self._on_event = on_event

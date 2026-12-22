@@ -202,6 +202,18 @@ def test_rnnoise_worker_streams_aligned_voice_and_bed():
         separator.shutdown()
 
 
+@pytest.mark.skipif(not PYTHON.exists(), reason="separator worker environment not installed")
+def test_the_separator_starts_when_the_host_exports_its_own_python_home(tmp_path, monkeypatch):
+    from a2a_runtime.workers.separator import RNNoiseSeparator
+
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path))
+    separator = RNNoiseSeparator([str(PYTHON), str(WORKER)])
+    try:
+        assert separator.failure is None
+    finally:
+        separator.shutdown()
+
+
 def synthetic_voice(seconds: float) -> np.ndarray:
     """Harmonics of a gliding pitch under two moving formants, in syllables."""
     t = np.arange(int(seconds * 48_000)) / 48_000

@@ -1,6 +1,7 @@
 """Exercise worker scheduling, finalization, and framed transport without model weights."""
 
 import io
+import os
 import sys
 import threading
 import time
@@ -427,6 +428,17 @@ def test_derived_conversions_are_found_by_stored_quantization():
     assert derive.for_source("qwen3-4b-instruct-2507", "ctranslate2", manifest)["id"] == "qwen3-4b-instruct-2507-ct2"
     assert derive.for_source("qwen3-4b-instruct-2507", "ctranslate2", manifest,
                              "int8_bfloat16")["id"] == "qwen3-4b-instruct-2507-ct2-int8"
+
+
+def test_only_another_interpreter_drops_the_host_python_home(monkeypatch):
+    from a2a_runtime.workers.protocol import worker_environment
+
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    assert worker_environment(["other-python"]) is None
+    monkeypatch.setenv("PYTHONHOME", "host-library")
+    assert worker_environment([sys.executable, "-m", "worker"]) is None
+    environment = worker_environment(["other-python"])
+    assert "PYTHONHOME" not in environment and environment["PATH"] == os.environ["PATH"]
 
 
 def _stage_options(*extra):
